@@ -19,13 +19,16 @@ import hashlib
 import uuid
 from typing import List, Dict, Tuple, Optional
 from dotenv import load_dotenv
-from sentence_transformers import SentenceTransformer
+from sentence_transformers import SentenceTransformer, CrossEncoder
 from sklearn.metrics.pairwise import cosine_similarity
 import google.generativeai as genai
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 import PyPDF2
 import re
 import unicodedata
+import difflib
+from collections import Counter
+from rank_bm25 import BM25Okapi
 
 # =============================================================================
 # CONFIGURATION AND CONSTANTS
@@ -58,6 +61,14 @@ try:
 except Exception as e:
     print(f"❌ Error loading SentenceTransformer model: {e}")
     embedding_model = None
+
+# Initialize CrossEncoder model with error handling
+try:
+    reranker_model = CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2')
+    print("✅ CrossEncoder reranker model loaded successfully")
+except Exception as e:
+    print(f"❌ Error loading CrossEncoder reranker model: {e}")
+    reranker_model = None
 
 # =============================================================================
 # TEXT NORMALIZATION FUNCTION (NEW)
@@ -115,28 +126,27 @@ def extract_pdf_structure(pages_text: list) -> list:
         })
     return structure
 
-def load_document(file_path: str) -> Tuple[Optional[str], Optional[list], Optional[str]]:
+def load_document(file_path: str) -> Tuple[Optional[str], Optional[list], Optional[list], Optional[str]]:
     """
     Loads text content from PDF or TXT files with comprehensive error handling.
-    Returns (full_text, structured_pages, error)
+    Returns (full_text, structured_pages, toc_data, error)
     structured_pages is a list of dicts with page_text, chapter_title, section_title.
+    toc_data is a list of dicts: [{'number': '1', 'title': 'Overview', 'page': 3}, ...]
     """
     try:
-        # Validate file existence
         if not os.path.exists(file_path):
-            return None, None, f"File not found: {file_path}"
-        # Check file permissions
+            return None, None, None, f"File not found: {file_path}"
         if not os.access(file_path, os.R_OK):
-            return None, None, f"Permission denied: Cannot read {file_path}"
-        # Process PDF files using PyPDF2
+            return None, None, None, f"Permission denied: Cannot read {file_path}"
         if file_path.lower().endswith('.pdf'):
             text = ""
             pages_text = []
+            toc_data = []
             try:
                 with open(file_path, 'rb') as file:
                     pdf_reader = PyPDF2.PdfReader(file)
                     if pdf_reader.is_encrypted:
-                        return None, None, f"PDF is encrypted: {file_path}"
+                        return None, None, None, f"PDF is encrypted: {file_path}"
                     for page_num, page in enumerate(pdf_reader.pages):
                         try:
                             page_text = page.extract_text()
@@ -146,36 +156,151 @@ def load_document(file_path: str) -> Tuple[Optional[str], Optional[list], Option
                         except Exception as e:
                             print(f"Warning: Could not extract text from page {page_num + 1}: {e}")
                             continue
+                # --- Robust TOC Extraction ---
+                toc_found = False
+                toc_lines = []
+                for page_num, page_text in pages_text[:15]:
+                    if not toc_found and re.search(r"table of contents|contents", page_text, re.IGNORECASE):
+                        toc_found = True
+                        lines = page_text.splitlines()
+                        start_idx = None
+                        for i, line in enumerate(lines):
+                            if re.search(r"table of contents|contents", line, re.IGNORECASE):
+                                start_idx = i + 1
+                                break
+                        if start_idx is not None:
+                            toc_lines.extend(lines[start_idx:])
+                        continue
+                    elif toc_found:
+                        if re.search(r"introduction|overview|chapter 1|^1 ", page_text, re.IGNORECASE):
+                            break
+                        toc_lines.extend(page_text.splitlines())
+                # Enhanced TOC regex: supports dotted lines, variable whitespace, section numbers
+                toc_entry_pattern = re.compile(r'^(\d+(?:\.\d+)*)(?:\s+|\s*\.\s*)+(.+?)(?:\s*\.\s*)+(\d+)$')
+                for line in toc_lines:
+                    match = toc_entry_pattern.match(line.strip())
+                    if match:
+                        number, title, page = match.groups()
+                        toc_data.append({'number': number, 'title': title.strip(), 'page': int(page)})
+                # Fallback: try to infer TOC if not found
+                if not toc_data:
+                    inferred_toc = []
+                    heading_pattern = re.compile(r'^(\d+(?:\.\d+)*)(?:\s+)([A-Za-z].{3,})', re.MULTILINE)
+                    for page_num, page_text in pages_text[:20]:
+                        for match in heading_pattern.finditer(page_text):
+                            number, title = match.groups()
+                            inferred_toc.append({'number': number, 'title': title.strip(), 'page': page_num + 1})
+                    toc_data = inferred_toc if inferred_toc else None
                 structured_pages = extract_pdf_structure(pages_text)
-                return normalize_text(text.strip()), structured_pages, None
+                return normalize_text(text.strip()), structured_pages, toc_data, None
             except Exception as e:
-                return None, None, f"Error reading PDF {file_path}: {e}"
-        # Process TXT files with UTF-8 encoding
+                return None, None, None, f"Error reading PDF {file_path}: {e}"
         elif file_path.lower().endswith('.txt'):
             try:
                 with open(file_path, 'r', encoding='utf-8') as file:
                     text = file.read()
-                return normalize_text(text.strip()), None, None
+                return normalize_text(text.strip()), None, None, None
             except UnicodeDecodeError:
                 try:
                     with open(file_path, 'r', encoding='latin-1') as file:
                         text = file.read()
-                    return normalize_text(text.strip()), None, None
+                    return normalize_text(text.strip()), None, None, None
                 except Exception as e:
-                    return None, None, f"Error reading TXT file {file_path}: {e}"
+                    return None, None, None, f"Error reading TXT file {file_path}: {e}"
             except Exception as e:
-                return None, None, f"Error reading TXT file {file_path}: {e}"
+                return None, None, None, f"Error reading TXT file {file_path}: {e}"
         else:
-            return None, None, f"Unsupported file type: {file_path}. Supported formats: PDF, TXT"
+            return None, None, None, f"Unsupported file type: {file_path}. Supported formats: PDF, TXT"
     except Exception as e:
-        return None, None, f"Unexpected error reading file {file_path}: {e}"
+        return None, None, None, f"Unexpected error reading file {file_path}: {e}"
 
-def chunk_document(text: str, doc_id: str, filename: str, chunk_size: int = 500, chunk_overlap: int = 50, structured_pages: list = None) -> List[Dict]:
+def parse_table_from_text(text):
+    """
+    Parse table-like text into a list of dicts (if headers detected) or lists.
+    Supports multi-line headers and merged cell filling.
+    Returns (table_data, headers) or (None, None) if not a table.
+    """
+    import re
+    lines = [l for l in text.splitlines() if l.strip()]
+    # Detect delimiter (|, tab, or multiple spaces)
+    delimiter = None
+    if any('|' in l for l in lines):
+        delimiter = '|'
+    elif any('\t' in l for l in lines):
+        delimiter = '\t'
+    elif any(re.search(r'\s{2,}', l) for l in lines):
+        delimiter = '  '
+    if not delimiter:
+        return None, None
+    # Split lines into columns
+    split_lines = [re.split(r'\s*\|\s*' if delimiter == '|' else delimiter, l.strip()) for l in lines]
+    split_lines = [[c for c in row if c.strip()] for row in split_lines]
+    # Multi-line header detection: first 2 lines are headers if both are mostly text and similar col count
+    header_rows = 1
+    if len(split_lines) > 1 and abs(len(split_lines[0]) - len(split_lines[1])) <= 1:
+        if all(any(c.isalpha() for c in cell) for cell in split_lines[0]) and all(any(c.isalpha() for c in cell) for cell in split_lines[1]):
+            header_rows = 2
+    headers = []
+    if header_rows == 2:
+        for h1, h2 in zip(split_lines[0], split_lines[1]):
+            headers.append(f"{h1.strip()} {h2.strip()}")
+    elif header_rows == 1:
+        headers = split_lines[0]
+    data_rows = split_lines[header_rows:]
+    # Fill down merged cells (empty cells get value from above)
+    for row_idx, row in enumerate(data_rows):
+        for col_idx, cell in enumerate(row):
+            if cell.strip() == '' and row_idx > 0:
+                row[col_idx] = data_rows[row_idx-1][col_idx]
+    # Build table_data
+    if headers and all(h.strip() for h in headers):
+        table_data = [dict(zip(headers, row)) for row in data_rows if len(row) == len(headers)]
+    else:
+        table_data = data_rows
+        headers = None
+    return table_data, headers
+
+def synthesize_cross_chunk_table(table_chunks):
+    """
+    Combine table data from multiple consecutive table chunks with similar headers/section.
+    Returns (combined_table_data, unified_headers, section, page_range)
+    """
+    if not table_chunks:
+        return None, None, None, None
+    # Use the most common headers among chunks
+    header_counts = {}
+    for chunk in table_chunks:
+        h = tuple(chunk.get('table_headers') or [])
+        header_counts[h] = header_counts.get(h, 0) + 1
+    unified_headers = max(header_counts, key=header_counts.get) if header_counts else None
+    # Combine all rows with matching headers
+    combined = []
+    for chunk in table_chunks:
+        if tuple(chunk.get('table_headers') or []) == unified_headers and chunk.get('table_data'):
+            combined.extend(chunk['table_data'])
+    # Deduplicate rows
+    seen = set()
+    deduped = []
+    for row in combined:
+        row_tuple = tuple(row.items()) if isinstance(row, dict) else tuple(row)
+        if row_tuple not in seen:
+            seen.add(row_tuple)
+            deduped.append(row)
+    # Section and page range
+    section = table_chunks[0].get('section_title') or table_chunks[0].get('chapter_title') or 'Unknown Section'
+    pages = [c.get('page_number') for c in table_chunks if c.get('page_number') is not None]
+    if pages:
+        page_range = f"p.{min(pages)+1}-{max(pages)+1}" if len(set(pages)) > 1 else f"p.{pages[0]+1}"
+    else:
+        page_range = "?"
+    return deduped, list(unified_headers) if unified_headers else None, section, page_range
+
+def chunk_document(text: str, doc_id: str, filename: str, chunk_size: int = 500, chunk_overlap: int = 50, structured_pages: list = None, toc_data: list = None) -> List[Dict]:
     """
     Splits text into context-aware chunks with comprehensive metadata.
     Accepts optional structured_pages for chapter/section metadata.
+    Accepts toc_data for robust chapter/section tagging.
     """
-    # Validate input parameters
     if not text or not text.strip():
         return []
     if chunk_size <= 0:
@@ -184,9 +309,7 @@ def chunk_document(text: str, doc_id: str, filename: str, chunk_size: int = 500,
         raise ValueError("chunk_overlap cannot be negative")
     if chunk_overlap >= chunk_size:
         raise ValueError("chunk_overlap must be less than chunk_size")
-    # Normalize text before splitting
     text = normalize_text(text)
-    # Use RecursiveCharacterTextSplitter for intelligent chunking
     text_splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
@@ -194,7 +317,6 @@ def chunk_document(text: str, doc_id: str, filename: str, chunk_size: int = 500,
         separators=["\n\n", "\n", " ", ""]
     )
     text_chunks = text_splitter.split_text(text)
-    # If structured_pages is provided, map chunk offsets to page/chapter/section
     page_offsets = []
     if structured_pages:
         offset = 0
@@ -202,26 +324,63 @@ def chunk_document(text: str, doc_id: str, filename: str, chunk_size: int = 500,
             page_len = len(normalize_text(page['page_text']))
             page_offsets.append((offset, offset + page_len, page))
             offset += page_len
+    toc_page_map = {}
+    if toc_data:
+        sorted_toc = sorted(toc_data, key=lambda x: x['page'])
+        for idx, entry in enumerate(sorted_toc):
+            start_page = entry['page']
+            end_page = sorted_toc[idx + 1]['page'] if idx + 1 < len(sorted_toc) else 9999
+            for p in range(start_page, end_page):
+                toc_page_map[p] = entry
+    heading_map = {}
+    if not toc_data and structured_pages:
+        heading_pattern = re.compile(r'^(\d+(?:\.\d+)*)(?:\s+)([A-Za-z].{3,})', re.MULTILINE)
+        for page in structured_pages:
+            for match in heading_pattern.finditer(page['page_text']):
+                number, title = match.groups()
+                heading_map[page['page_num']] = {'number': number, 'title': title}
     chunks = []
     running_offset = 0
     for i, chunk_content in enumerate(text_chunks):
         chunk_id = hashlib.sha256(f"{doc_id}-{i}-{chunk_content}".encode('utf-8')).hexdigest()
-        # Default metadata
         chapter_title = None
         chapter_number = None
         section_title = None
         page_number = None
-        # If structured_pages, find which page/chapter/section this chunk belongs to
+        section_heading = None
+        is_table_chunk = False
+        table_data = None
+        table_headers = None
+        # Assign metadata using structured_pages
         if structured_pages:
             chunk_start = running_offset
             chunk_end = running_offset + len(chunk_content)
             for start, end, page in page_offsets:
                 if start <= chunk_start < end:
-                    chapter_title = page.get('chapter_title')
-                    chapter_number = page.get('chapter_number')
-                    section_title = page.get('section_title')
                     page_number = page.get('page_num')
+                    section_title = page.get('section_title')
                     break
+        # Use TOC to assign chapter/section metadata
+        if toc_data and page_number is not None and (page_number + 1) in toc_page_map:
+            toc_entry = toc_page_map[page_number + 1]
+            chapter_number = toc_entry['number']
+            chapter_title = toc_entry['title']
+        # Fallback: use heading_map if no TOC
+        if not toc_data and page_number is not None and page_number in heading_map:
+            chapter_number = heading_map[page_number]['number']
+            chapter_title = heading_map[page_number]['title']
+        # Extract sub-section heading from chunk content (e.g., 2.1 Some Subsection)
+        subsection_match = re.match(r'^(\d+\.\d+)\s+(.+)', chunk_content.strip())
+        if subsection_match:
+            section_heading = subsection_match.group(0)
+        # Heuristic for tabular data: high density of short lines, delimiters, or columns
+        lines = chunk_content.splitlines()
+        short_lines = [l for l in lines if len(l.strip()) > 0 and len(l.strip()) < 40]
+        delimiter_lines = [l for l in lines if '\t' in l or '|' in l or ',' in l]
+        multi_column_lines = [l for l in lines if len(l.split()) > 4]
+        if (len(short_lines) > 3 and len(short_lines) / max(1, len(lines)) > 0.5) or len(delimiter_lines) > 2 or len(multi_column_lines) > 2:
+            is_table_chunk = True
+            table_data, table_headers = parse_table_from_text(chunk_content)
         chunk_dict = {
             'content': chunk_content,
             'doc_id': doc_id,
@@ -233,6 +392,10 @@ def chunk_document(text: str, doc_id: str, filename: str, chunk_size: int = 500,
             'chapter_title': chapter_title,
             'chapter_number': chapter_number,
             'section_title': section_title,
+            'section_heading': section_heading,
+            'is_table_chunk': is_table_chunk,
+            'table_data': table_data,
+            'table_headers': table_headers,
             'timestamp_hint': None
         }
         chunks.append(chunk_dict)
@@ -610,78 +773,282 @@ class InMemoryVectorStore:
 # GEMINI INTEGRATION FUNCTION
 # =============================================================================
 
-def generate_answer_with_gemini(query: str, context_chunks: List[Dict]) -> str:
+def rerank_chunks(query: str, chunks_to_rerank: list, top_k_reranked: int = 7) -> list:
     """
-    Generates a context-rich answer using Google Gemini with source citations.
-    
-    This function constructs a comprehensive prompt that includes the user's
-    question and relevant context chunks. It uses Google Gemini to generate
-    an answer that cites specific sources from the provided context.
-    
-    Args:
-        query (str): User's question to be answered
-        context_chunks (List[Dict]): Retrieved context chunks with metadata
-        
-    Returns:
-        str: Generated answer text or error message
-        
-    Note:
-        - Requires valid GEMINI_API_KEY in environment variables
-        - Constructs detailed prompt with source citations
-        - Handles API errors gracefully
-        - Returns user-friendly error messages
-        
-    Example:
-        >>> answer = generate_answer_with_gemini("What is AI?", context_chunks)
-        >>> print(answer)
+    Use a cross-encoder to rerank candidate chunks for a query. Returns the top_k_reranked most relevant chunks.
     """
-    # Check for GEMINI_API_KEY configuration
-    if not GEMINI_API_KEY:
-        return "Error: GEMINI_API_KEY not configured. Please check your .env file."
-    
-    # Validate input parameters
-    if not query or not query.strip():
-        return "Error: Query cannot be empty"
-    
-    if not context_chunks:
-        return "I couldn't find any relevant information in the loaded documents to answer your question."
-    
-    try:
-        # Initialize Gemini model
-        model = genai.GenerativeModel('gemini-1.5-flash')  # Free tier model as of 2024-2025
-        
-        # Format context chunks with source information
-        context_text = ""
-        for i, chunk in enumerate(context_chunks, 1):
-            context_text += f"Source {i} (File: {chunk['source']}):\n"
-            context_text += f"{chunk['content']}\n\n"
-        
-        # Detect if the user is asking for a summary
-        summary_keywords = [
-            'summary', 'summarize', 'give me a summary', 'provide a summary',
-            'can you summarize', 'please summarize', 'brief summary', 'short summary',
-            'chapter summary', 'section summary', 'document summary', 'overall summary',
-            'summarise', 'summarization', 'summarise this', 'summarize this', 'summarize the following',
-        ]
-        is_summary_request = any(kw in query.lower() for kw in summary_keywords)
-        
-        if is_summary_request:
-            prompt = f"""You are a helpful assistant. Your ONLY task is to provide a clear, concise, and well-structured summary of the content below. Do NOT answer questions, do NOT elaborate, do NOT provide explanations, and do NOT include anything except the summary itself. If the content is technical, explain terms simply.\n\nUser Request: {query}\n\nContext:\n{context_text}\n\nPlease provide ONLY the summary, nothing else."""
+    if not chunks_to_rerank or not query or reranker_model is None:
+        return chunks_to_rerank[:top_k_reranked]
+    pairs = [(query, chunk.get('content', '')) for chunk in chunks_to_rerank]
+    scores = reranker_model.predict(pairs)
+    scored_chunks = list(zip(scores, chunks_to_rerank))
+    scored_chunks.sort(reverse=True, key=lambda x: x[0])
+    return [chunk for score, chunk in scored_chunks[:top_k_reranked]]
+
+# Enhanced Gemini answer generation with reranking, self-critique, and structured markdown
+
+def headers_are_similar(headers1, headers2, threshold=0.7):
+    """
+    Return True if two header lists are similar enough (using difflib SequenceMatcher ratio).
+    """
+    if not headers1 or not headers2:
+        return False
+    if abs(len(headers1) - len(headers2)) > 1:
+        return False
+    matches = 0
+    for h1 in headers1:
+        best = max((difflib.SequenceMatcher(None, h1.lower(), h2.lower()).ratio() for h2 in headers2), default=0)
+        if best >= threshold:
+            matches += 1
+    return matches >= min(len(headers1), len(headers2)) * threshold
+
+def is_table_continuation(chunk):
+    """
+    Returns True if the chunk's headers or first line indicate a table continuation.
+    """
+    headers = chunk.get('table_headers') or []
+    if any(re.search(r'(continued|cont\.?|continue)', h, re.IGNORECASE) for h in headers):
+        return True
+    content = chunk.get('content', '').splitlines()
+    if content and re.search(r'(continued|cont\.?|continue)', content[0], re.IGNORECASE):
+        return True
+    return False
+
+def stitch_horizontal_tables(table_chunks, row_tolerance=1, header_threshold=0.7):
+    """
+    Horizontally stitch consecutive table chunks on the same page/section with similar row counts and fuzzy-matched headers.
+    Also merges chunks marked as table continuations.
+    Returns a list of stitched table chunks (each with merged headers and rows).
+    """
+    if not table_chunks:
+        return []
+    stitched = []
+    used = set()
+    for i, chunk in enumerate(table_chunks):
+        if i in used:
+            continue
+        group = [chunk]
+        base_rows = chunk.get('table_data')
+        base_headers = chunk.get('table_headers') or []
+        base_page = chunk.get('page_number')
+        base_section = chunk.get('section_title') or chunk.get('chapter_title')
+        for j in range(i+1, len(table_chunks)):
+            other = table_chunks[j]
+            if j in used:
+                continue
+            # Same page/section
+            same_page = other.get('page_number') == base_page
+            same_section = (other.get('section_title') or other.get('chapter_title')) == base_section
+            # Similar row count
+            other_rows = other.get('table_data')
+            other_headers = other.get('table_headers') or []
+            if base_rows and other_rows and same_page and same_section:
+                if abs(len(base_rows) - len(other_rows)) <= row_tolerance:
+                    if headers_are_similar(base_headers, other_headers, threshold=header_threshold) or is_table_continuation(other):
+                        group.append(other)
+                        used.add(j)
+        if len(group) == 1:
+            stitched.append(chunk)
         else:
-            # Construct comprehensive prompt with clear instructions
-            prompt = f"""You are a helpful assistant that answers questions based on the provided context.\n\nInstructions:\n1. Answer the question using ONLY the information provided in the context below.\n2. If the context doesn't contain enough information to answer the question, say so clearly.\n3. Cite your sources by mentioning the filename when referencing information.\n4. Provide an EXPANDED, detailed, and multi-paragraph answer. Summarize, explain, and elaborate as much as possible.\n5. Structure your answer with headings, bullet points, or numbered lists if appropriate for clarity.\n6. If the question is about a chapter, section, or topic, provide a comprehensive summary and highlight key points.\n7. If the question is ambiguous, ask for clarification.\n\nUser Question: {query}\n\nContext:\n{context_text}\n\nPlease provide a detailed, well-structured, and expanded answer based on the context above. If possible, include summaries, explanations, and examples to make the answer as helpful as possible."""
-        
-        # Generate response using Gemini API
-        response = model.generate_content(prompt)
-        
-        # Validate and return response
-        if response and response.text:
-            return response.text
-        else:
-            return "Error: Empty response from Gemini API"
-            
-    except Exception as e:
-        return f"Error generating answer with Gemini: {e}"
+            # Merge headers and rows horizontally
+            all_headers = []
+            all_rows = []
+            for g in group:
+                all_headers.extend(g.get('table_headers') or [])
+            # Pad rows to max length
+            max_rows = max(len(g.get('table_data') or []) for g in group)
+            group_rows = [g.get('table_data') or [] for g in group]
+            for row_idx in range(max_rows):
+                stitched_row = []
+                for rows in group_rows:
+                    if row_idx < len(rows):
+                        row = rows[row_idx]
+                        if isinstance(row, dict):
+                            stitched_row.extend(list(row.values()))
+                        else:
+                            stitched_row.extend(row)
+                    else:
+                        stitched_row.extend([''] * (len(rows[0]) if rows and isinstance(rows[0], list) else 1))
+                all_rows.append(stitched_row)
+            stitched.append({
+                'content': '\n'.join([str(r) for r in all_rows]),
+                'table_headers': all_headers,
+                'table_data': all_rows,
+                'is_table_chunk': True,
+                'page_number': base_page,
+                'section_title': base_section,
+                'chapter_title': chunk.get('chapter_title'),
+                'chapter_number': chunk.get('chapter_number'),
+            })
+        used.add(i)
+    return stitched
+
+def table_confidence_score(chunk):
+    """
+    Assign a confidence score (0-1) to a table chunk based on header consistency, row/column regularity, and delimiter clarity.
+    Higher is better.
+    """
+    headers = chunk.get('table_headers') or []
+    data = chunk.get('table_data') or []
+    if not headers or not data:
+        return 0.0
+    # Header consistency: all headers are non-empty and unique
+    header_score = 1.0 if all(h.strip() for h in headers) and len(set(headers)) == len(headers) else 0.5
+    # Row/column regularity: most rows have the same length as headers
+    row_lengths = [len(row) if isinstance(row, list) else len(row.values()) for row in data]
+    reg_score = sum(1 for l in row_lengths if l == len(headers)) / max(1, len(row_lengths))
+    # Delimiter clarity: if original content has clear delimiters
+    content = chunk.get('content', '')
+    delim_score = 1.0 if ('|' in content or '\t' in content or ',' in content) else 0.5
+    # Final score: weighted average
+    return 0.4 * header_score + 0.4 * reg_score + 0.2 * delim_score
+
+def filter_table_data(table_data, headers, query):
+    """
+    Filter table rows based on query keywords (e.g., 'type string' -> only rows where any cell contains 'string').
+    Returns filtered table_data and a filter description.
+    """
+    import re
+    qwords = [w for w in re.split(r'\W+', query.lower()) if w]
+    if not qwords:
+        return table_data, None
+    filtered = []
+    for row in table_data:
+        row_values = [str(row.get(h, '') if isinstance(row, dict) else cell).lower() for h, cell in zip(headers, row)]
+        if any(any(q in v for v in row_values) for q in qwords):
+            filtered.append(row)
+    if filtered and len(filtered) < len(table_data):
+        return filtered, f"Filtered rows by query keywords: {', '.join(qwords)}"
+    return table_data, None
+
+def summarize_table(table_data, headers, n=5):
+    """
+    Return the top n rows and, if possible, the most common values per column.
+    """
+    summary = table_data[:n]
+    col_summaries = {}
+    if headers and table_data:
+        for idx, h in enumerate(headers):
+            col = [str(row.get(h, '') if isinstance(row, dict) else row[idx]) for row in table_data if (isinstance(row, dict) and h in row) or (isinstance(row, list) and idx < len(row))]
+            most_common = Counter(col).most_common(1)
+            if most_common:
+                col_summaries[h] = most_common[0][0]
+    return summary, col_summaries
+
+def highlight_table_cells(table_data, headers, query):
+    """
+    Bold cells in the table that match any query keyword.
+    Returns a new table_data with markdown bolding applied.
+    """
+    import re
+    qwords = [w for w in re.split(r'\W+', query.lower()) if w]
+    if not qwords:
+        return table_data
+    highlighted = []
+    for row in table_data:
+        new_row = []
+        for idx, cell in enumerate(row if isinstance(row, list) else [row.get(h, '') for h in headers]):
+            cell_str = str(cell)
+            if any(q in cell_str.lower() for q in qwords):
+                cell_str = f"**{cell_str}**"
+            new_row.append(cell_str)
+        highlighted.append(new_row)
+    return highlighted
+
+def generate_answer_with_gemini(query: str, context_chunks: list, query_embedding: np.ndarray, all_chunks: list, rerank_top_k: int = 7) -> str:
+    """
+    Generate a hyper-direct, context-bound answer with Gemini, with special handling for tabular and procedural queries.
+    - Extreme directness: No filler, start with answer.
+    - Strict context: Use ONLY 'Document Context'. State clearly if info is not found.
+    - Tabular: Present as markdown table or key-value pairs, not description.
+    - Citation: Cite page number(s) after each fact.
+    - Procedural: List steps as numbered points, exactly as in doc.
+    """
+    table_query_keywords = ["table", "list", "fields", "columns", "parameters", "matrix", "mapping"]
+    procedural_keywords = ["how to", "steps to", "configure", "setup", "create", "procedure", "process", "set up", "step by step", "instruction", "install", "enable", "register", "initialize", "make", "add", "remove", "delete", "update", "edit"]
+    is_table_query = any(kw in query.lower() for kw in table_query_keywords)
+    is_procedural_query = any(kw in query.lower() for kw in procedural_keywords)
+    # 1. Rerank top-K chunks
+    reranked_chunks = rerank_chunks(query, context_chunks, top_k_reranked=rerank_top_k)
+    # 2. If no high-confidence match, trigger a broader re-retrieval
+    high_confidence = any(cosine_similarity([query_embedding], [np.array(chunk['embedding'])])[0][0] > 0.55 for chunk in reranked_chunks)
+    if not high_confidence:
+        reranked_chunks = rerank_chunks(query, all_chunks, top_k_reranked=rerank_top_k)
+    # 3. Table-aware answer synthesis (cross-chunk, horizontal stitching)
+    table_chunks = [c for c in reranked_chunks if c.get('is_table_chunk') and c.get('table_data')]
+    if is_table_query and table_chunks:
+        stitched_tables = stitch_horizontal_tables(table_chunks)
+        best_table = max(stitched_tables, key=lambda t: table_confidence_score(t), default=None)
+        confidence = table_confidence_score(best_table) if best_table else 0.0
+        if best_table and best_table.get('table_headers') and best_table.get('table_data'):
+            headers = best_table['table_headers']
+            table_data = best_table['table_data']
+            section = best_table.get('section_title') or best_table.get('chapter_title') or 'Unknown Section'
+            page = best_table.get('page_number')
+            page_str = f"p.{page+1}" if page is not None else "?"
+            # Highlighting
+            table_data = highlight_table_cells(table_data, headers, query)
+            md = f"| " + " | ".join(headers) + " |\n"
+            md += "|" + "|".join(["---"] * len(headers)) + "|\n"
+            for row in table_data:
+                md += "| " + " | ".join(str(cell) for cell in row) + " |\n"
+            md += f"> (from section {section}, {page_str})\n\n"
+            if confidence < 0.7:
+                md += f"⚠️ Table structure inferred; verify for accuracy. (Confidence: {confidence:.2f})\n"
+            md += "[Strictly extracted from Document Context. No additional commentary.]\n"
+            return md
+    # 4. Build hyper-specific prompt for Gemini
+    context_md = ""
+    for i, chunk in enumerate(reranked_chunks, 1):
+        section = chunk.get('section_title') or chunk.get('chapter_title') or 'Unknown Section'
+        page = chunk.get('page_number')
+        page_str = f"p.{page+1}" if page is not None else "?"
+        context_md += f"### 🔹 {section}\n- {chunk['content']}\n> (from section {section}, {page_str})\n\n"
+    # Prompt engineering
+#     prompt = f"""
+# You are an expert technical assistant. Your answer must follow these rules:
+# - **Begin directly with the answer. Do NOT add conversational filler or introductions.**
+# - **Extract information ONLY from the 'Document Context' below. If information is not found, state: 'Information not found in the provided document context.'**
+# - **For tabular data, re-present the relevant portions of the table directly using Markdown table format, or as a concise list of key-value pairs. Do not describe the table; extract its content.**
+# - **For procedural steps, list them using numbered points, exactly as found in the document.**
+# - **After each fact, step, or table row, cite the original page number(s) from the document in parentheses. Example: (p.12)**
+# - **Do NOT use any information not present in the Document Context.**
+# - **Be extremely direct and precise.**
+
+# User Query: {query}
+
+# Document Context:
+# {context_md}
+# """
+
+    prompt = f"""You are a helpful, professional, and clear technical expert, dedicated to guiding the user through complex documentation. Your primary goal is to answer the 'User Query' directly and concisely, drawing *only* from the 'Document Context' provided.
+
+Strict Instructions for a Human-like and Accurate Response:
+1.  **Direct & Professional Answer:** Begin your response directly with the answer to the question. Use clear, concise, and professional language. Avoid overly robotic or overly casual phrasing.
+2.  **Context Bound & Cited:** Refer *solely* to the 'Document Context'. Do NOT use outside knowledge or infer beyond the given text. For *every piece of information* provided, cite the original page number(s) from the document immediately after the relevant phrase or sentence.
+3.  **Tabular Data Clarity:** If the 'Document Context' contains tables relevant to the query, extract the specific data points requested or relevant rows/columns and present them clearly (e.g., as a markdown table or structured list). Do not just describe the table's existence.
+4.  **Procedural Steps:** For procedural instructions or 'how-to' questions, list the steps clearly using numbered lists or bullet points.
+5.  **Nuance & Confidence:** If the information's certainty is not absolute based on the context, use cautious phrasing like 'It appears that...', 'The document suggests...', or 'Based on the provided information, it seems...'. If the document does not contain the answer, state that clearly and concisely, e.g., "The document does not provide information on...".
+6.  **Vary Phrasing:** Vary sentence structure and vocabulary to enhance readability and natural flow. Avoid repetitive sentence beginnings.
+
+Document Context:
+{context_md}
+
+User Query:
+{query}
+
+Answer (professional, clear, and directly from context, with citations):
+"""
+    model = genai.GenerativeModel('gemini-1.5-flash')
+    response = model.generate_content(prompt)
+    if response and response.text:
+        return response.text.strip()
+    else:
+        return "Error: Empty response from Gemini API"
+
+# For backward compatibility
+
+generate_structured_answer_with_gemini = generate_answer_with_gemini
 
 def estimate_tokens(text: str) -> int:
     # Try tiktoken, fallback to char/4 (safe for most LLMs)
@@ -714,11 +1081,11 @@ def iterative_summarize_chunks(chunks, query, llm_model=None, max_tokens_per_gro
         "If the content is technical, explain terms simply."
     )
     if len(groups) == 1:
-        return generate_answer_with_gemini(improved_summary_prompt, groups[0])
+        return generate_answer_with_gemini(improved_summary_prompt, groups[0], None, None)
     else:
         partial_summaries = []
         for group in groups:
-            summary = generate_answer_with_gemini(improved_summary_prompt, group)
+            summary = generate_answer_with_gemini(improved_summary_prompt, group, None, None)
             partial_summaries.append({'content': summary})
         # Efficient reduce: group partial summaries into larger batches
         reduced_groups = [partial_summaries[i:i+reduce_batch_size] for i in range(0, len(partial_summaries), reduce_batch_size)]
@@ -1267,3 +1634,109 @@ def load_summary_cache(doc_id: str, group_title: str, group_type: str = 'chapter
         except Exception as e:
             print(f'Error loading summary cache: {e}')
     return None
+
+# --- Answer Caching for Procedural/Complex Q&A ---
+def get_answer_cache_path(doc_id: str, query: str, section_key: str = None) -> str:
+    import hashlib
+    safe_query = hashlib.sha256(query.encode('utf-8')).hexdigest()[:16]
+    safe_section = section_key.replace(' ', '_') if section_key else 'nosection'
+    return os.path.join('summaries', f'{doc_id}_answer_{safe_section}_{safe_query}.txt')
+
+def save_answer_cache(doc_id: str, query: str, answer: str, section_key: str = None):
+    try:
+        os.makedirs('summaries', exist_ok=True)
+        path = get_answer_cache_path(doc_id, query, section_key)
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(answer)
+    except Exception as e:
+        print(f'Error saving answer cache: {e}')
+
+def load_answer_cache(doc_id: str, query: str, section_key: str = None) -> str:
+    path = get_answer_cache_path(doc_id, query, section_key)
+    if os.path.exists(path):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                return f.read()
+        except Exception as e:
+            print(f'Error loading answer cache: {e}')
+    return None
+
+def keyword_search(query: str, chunks: list, k: int = 10) -> list:
+    """
+    Perform BM25 keyword search over chunk contents.
+    Returns the top-k most relevant chunks based on keyword overlap.
+    """
+    if not chunks or not query:
+        return []
+    # Tokenize chunk contents
+    def tokenize(text):
+        import re
+        return [w.lower() for w in re.findall(r"\w+", text)]
+    corpus = [tokenize(chunk.get('content', '')) for chunk in chunks]
+    bm25 = BM25Okapi(corpus)
+    query_tokens = tokenize(query)
+    scores = bm25.get_scores(query_tokens)
+    # Get top-k indices
+    top_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:k]
+    return [chunks[i] for i in top_indices if scores[i] > 0]
+
+def hybrid_search(query: str, vector_store, chunks: list, embedding_model, k_semantic: int = 10, k_keyword: int = 10, candidate_pool_size: int = 50) -> list:
+    """
+    Perform both semantic (vector) and keyword (BM25) search, combine results, deduplicate, and return a candidate pool.
+    """
+    # Semantic search
+    try:
+        query_embedding = embedding_model.encode([query])[0]
+        semantic_results = vector_store.search(query_embedding, k=k_semantic)
+    except Exception:
+        semantic_results = []
+    # Keyword search
+    keyword_results = keyword_search(query, chunks, k=k_keyword)
+    # Combine and deduplicate (by chunk_id if available, else by content hash)
+    seen = set()
+    combined = []
+    for chunk in semantic_results + keyword_results:
+        chunk_id = chunk.get('chunk_id') or hash(chunk.get('content', ''))
+        if chunk_id not in seen:
+            combined.append(chunk)
+            seen.add(chunk_id)
+    # Limit to candidate_pool_size
+    return combined[:candidate_pool_size]
+
+def rewrite_query(user_query: str) -> str:
+    """
+    Use Gemini 1.5 Flash to rewrite or expand the user query for more effective document retrieval.
+    The prompt instructs Gemini to clarify intent, add relevant keywords, and expand acronyms if obvious.
+    Returns only the rewritten query as a string.
+    """
+    if not user_query or not isinstance(user_query, str):
+        return user_query
+    prompt = (
+        "Rewrite or expand the following user query to be more effective for a document retrieval system. "
+        "Focus on clarifying intent, adding relevant keywords, and expanding acronyms if obvious. "
+        "Return only the rewritten query.\n\nUser Query: " + user_query
+    )
+    model = genai.GenerativeModel('gemini-1.5-flash')
+    response = model.generate_content(prompt)
+    if response and response.text:
+        return response.text.strip()
+    return user_query
+
+def compress_context(context_text: str, query: str, token_threshold: int = 50000) -> str:
+    """
+    Use Gemini 1.5 Flash to condense the context, extracting only information most relevant to the query.
+    Preserves key facts, steps, tabular data, and page citations.
+    """
+    if not context_text or not query:
+        return context_text
+    prompt = (
+        "Condense the following 'Document Context' to extract only the information most relevant to the 'User Query'. "
+        "Preserve key facts, steps, and tabular data. Maintain original page citations. "
+        "This compressed context will be used for final answer generation.\n\n"
+        f"User Query: {query}\n\nDocument Context:\n{context_text}"
+    )
+    model = genai.GenerativeModel('gemini-1.5-flash')
+    response = model.generate_content(prompt)
+    if response and response.text:
+        return response.text.strip()
+    return context_text

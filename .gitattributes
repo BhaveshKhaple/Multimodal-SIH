@@ -1,0 +1,100 @@
+# Set default behavior to automatically normalize line endings
+* text=auto
+
+# Explicitly declare text files you want to always be normalized and converted
+# to native line endings on checkout
+*.py text
+*.md text
+*.txt text
+*.json text
+*.yaml text
+*.yml text
+*.toml text
+*.ini text
+*.cfg text
+*.conf text
+*.sh text
+*.bat text
+*.ps1 text
+*.js text
+*.ts text
+*.jsx text
+*.tsx text
+*.html text
+*.css text
+*.scss text
+*.sass text
+*.xml text
+*.svg text
+*.csv text
+*.sql text
+*.r text
+*.R text
+*.ipynb text
+
+# Declare files that will always have CRLF line endings on checkout
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Declare files that will always have LF line endings on checkout
+*.sh text eol=lf
+
+# Denote all files that are truly binary and should not be modified
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.tar.gz binary
+*.exe binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.class binary
+*.jar binary
+*.war binary
+*.ear binary
+*.pyc binary
+*.pyo binary
+*.pyd binary
+*.pdb binary
+*.obj binary
+*.o binary
+*.a binary
+*.lib binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.dmg binary
+*.iso binary
+*.bin binary
+*.dat binary
+*.db binary
+*.sqlite binary
+*.sqlite3 binary
+*.db-journal binary
+*.db-wal binary
+*.db-shm binary
+*.lock binary
+*.pid binary
+*.tmp binary
+*.temp binary
+*.log binary
+*.bak binary
+*.backup binary
+*.old binary
+*.orig binary
+*.rej binary
+*.swp binary
+*.swo binary
+*.swn binary
+*.sublime-workspace binary
+*.sublime-project binary
+*.vscode binary
+*.idea binary
+*.DS_Store binary
+*.Thumbs.db binary
+*.desktop.ini binary 

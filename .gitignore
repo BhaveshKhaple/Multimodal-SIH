@@ -12,7 +12,9 @@ desktop.ini
 .vscode/             # Visual Studio Code settings
 *.sublime-project
 *.sublime-workspace
-.idea/               # IntelliJ/PyCharm IDE files
+.idea/    
+/embeddings
+/summaries
 
 # Ignore Python specific files (assuming your RAG project uses Python)
 __pycache__/

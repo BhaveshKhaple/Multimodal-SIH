@@ -29,7 +29,7 @@ from utils import (
     save_embeddings,
     load_embeddings,
     get_available_embedding_sets,
-    generate_answer_with_gemini,
+    generate_structured_answer_with_gemini,
     embedding_model, # This might still be None initially if configure is not called before its definition
     calculate_retrieval_metrics,
     calculate_response_metrics,
@@ -39,7 +39,14 @@ from utils import (
     iterative_summarize_chunks,
     group_and_summarize,
     load_summary_cache,
-    save_summary_cache
+    save_summary_cache,
+    load_answer_cache,
+    save_answer_cache,
+    keyword_search,
+    hybrid_search,
+    rerank_chunks,
+    rewrite_query,
+    compress_context
 )
 
 # =============================================================================
@@ -119,6 +126,10 @@ if 'embedding_model_loaded' not in st.session_state:
 if 'last_query_metrics' not in st.session_state:
     st.session_state.last_query_metrics = None
 
+# At the top, after session state initialization:
+if 'last_load_error_message' not in st.session_state:
+    st.session_state.last_load_error_message = None
+
 # =============================================================================
 # ERROR HANDLING AND STATUS DISPLAY
 # =============================================================================
@@ -190,13 +201,13 @@ with st.sidebar:
                         doc_id = str(uuid.uuid4())
 
                         # Load document content with error handling
-                        text, structured_pages, error = load_document(temp_file_path)
+                        text, structured_pages, toc_data, error = load_document(temp_file_path)
                         if error:
                             st.error(f"Error loading {uploaded_file.name}: {error}")
                             continue
 
                         # Chunk the document into manageable pieces, passing structured_pages
-                        chunks = chunk_document(text, doc_id, uploaded_file.name, structured_pages=structured_pages)
+                        chunks = chunk_document(text, doc_id, uploaded_file.name, structured_pages=structured_pages, toc_data=toc_data)
 
                         # Generate embeddings for the chunks
                         # This `generate_embeddings` function in utils.py needs to use the configured genai.
@@ -209,16 +220,24 @@ with st.sidebar:
                         # Clean up temporary file
                         os.remove(temp_file_path)
 
+                        # Store TOC in session state if found
+                        if toc_data:
+                            if 'toc_data' not in st.session_state:
+                                st.session_state.toc_data = []
+                            st.session_state.toc_data.extend(toc_data)
+
                     # Save embeddings if chunks were successfully generated
                     if all_chunks:
                         success, error = save_embeddings(all_chunks, new_embedding_set_name)
                         if success:
-                            # Update session state with new data
                             st.session_state.vector_store = InMemoryVectorStore()
                             st.session_state.vector_store.add_vectors(all_chunks)
                             st.session_state.current_embeddings_name = new_embedding_set_name
-
-                            # Display success message with details
+                            st.session_state.chat_history = []  # Clear chat history for new context (only here)
+                            # Clear all answer/session caches
+                            st.session_state.chapter_summaries = None
+                            st.session_state.section_summaries = None
+                            # Optionally, clear any other custom caches here
                             st.success(f"✅ Successfully processed {len(uploaded_files)} files and generated {len(all_chunks)} embeddings!")
                             st.rerun()
                         else:
@@ -261,14 +280,24 @@ with st.sidebar:
                     embeddings_data, error = load_embeddings(selected_embedding_set)
                     if error:
                         st.error(f"Error loading embeddings: {error}")
+                        st.session_state.last_load_error_message = f"Error loading embeddings: {error}"
+                        st.session_state.vector_store = InMemoryVectorStore()  # Ensure it's empty but valid
+                        st.session_state.current_embeddings_name = None
+                        # Optionally, disable chat input or set a flag here if needed
+                    elif not embeddings_data:
+                        st.error(f"Error: Loaded embedding set '{selected_embedding_set}' contains no valid data. Please check the source file.")
+                        st.session_state.last_load_error_message = f"Error: Loaded embedding set '{selected_embedding_set}' contains no valid data. Please check the source file."
+                        st.session_state.vector_store = InMemoryVectorStore()  # Ensure it's empty but valid
+                        st.session_state.current_embeddings_name = None
+                        # Do NOT rerun, keep user on page to fix
                     else:
-                        # Update session state with loaded data
                         st.session_state.vector_store = InMemoryVectorStore()
                         st.session_state.vector_store.add_vectors(embeddings_data)
                         st.session_state.current_embeddings_name = selected_embedding_set
-                        st.session_state.chat_history = []  # Clear chat history for new context
-
-                        # Display success message
+                        st.session_state.last_load_error_message = None
+                        # Clear all answer/session caches
+                        st.session_state.chapter_summaries = None
+                        st.session_state.section_summaries = None
                         st.success(f"✅ Successfully loaded embedding set: {selected_embedding_set}")
                         st.rerun()
     else:
@@ -338,6 +367,8 @@ st.header("💬 Chatbot")
 
 # Display chat history with proper formatting
 for message in st.session_state.chat_history:
+    if not message["content"]:
+        continue
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
 
@@ -346,7 +377,62 @@ for message in st.session_state.chat_history:
 # =============================================================================
 
 # Place this before any use of handled_chapter_summary, before chat input and chapter summary logic
-handled_chapter_summary = False
+import re
+user_query = st.chat_input(
+    "Ask a question...",
+    disabled=not st.session_state.embedding_model_loaded or len(st.session_state.vector_store.chunks_data) == 0
+)
+
+# Prevent processing or displaying empty/None user queries
+if user_query is None or (isinstance(user_query, str) and user_query.strip() == ""):
+    handled_chapter_summary = True  # Prevents further processing
+    user_query = None  # Ensure it's not processed below
+
+# Now it's safe to use user_query!
+import re
+user_query_str = user_query if isinstance(user_query, str) else (str(user_query) if user_query is not None else "")
+user_query_lower = user_query_str.lower()
+toc_keywords = ["table of contents", "contents of the book", "list of content", "toc", "show contents", "show toc", "list chapters", "list sections", "book contents"]
+handled_chapter_summary = False if user_query is not None else True
+if any(kw in user_query_lower for kw in toc_keywords):
+    if 'toc_data' in st.session_state and st.session_state.toc_data:
+        toc_list = st.session_state.toc_data
+        toc_md = "\n".join([f"**{entry['number']}**. {entry['title']} (Page {entry['page']})" for entry in toc_list])
+        st.session_state.chat_history.append({"role": "user", "content": user_query})
+        with st.chat_message("user"):
+            st.markdown(user_query)
+        with st.chat_message("assistant"):
+            st.markdown("### Table of Contents\n" + toc_md)
+        st.session_state.chat_history.append({"role": "assistant", "content": "### Table of Contents\n" + toc_md})
+    else:
+        st.session_state.chat_history.append({"role": "user", "content": user_query})
+        with st.chat_message("user"):
+            st.markdown(user_query)
+        with st.chat_message("assistant"):
+            st.markdown("This document does not offer a table of contents or the contents could not be extracted.")
+        st.session_state.chat_history.append({"role": "assistant", "content": "This document does not offer a table of contents or the contents could not be extracted."})
+    handled_chapter_summary = True
+
+# Chapter summary by query (e.g., 'summarize chapter 2')
+chapter_match = re.match(r"summarize chapter (\d+)", user_query_lower)
+if chapter_match:
+    chapter_num = chapter_match.group(1)
+    chapter_chunks = [c for c in st.session_state.vector_store.chunks_data if c.get('chapter_number') == chapter_num]
+    if chapter_chunks:
+        chapter_title = chapter_chunks[0].get('chapter_title', f'Chapter {chapter_num}')
+        summary_prompt = f"Summarize the following 'Chapter {chapter_num}: {chapter_title}' content. Provide a comprehensive overview, highlighting key concepts, main arguments, and important takeaways. Use headings and bullet points for clarity."
+        assistant_response = iterative_summarize_chunks(chapter_chunks, summary_prompt)
+    else:
+        assistant_response = f"No content found for Chapter {chapter_num}."
+    st.markdown(assistant_response)
+    st.session_state.chat_history.append({"role": "assistant", "content": assistant_response})
+    handled_chapter_summary = True
+
+# Enhanced procedural context retrieval
+procedural_keywords = ["how to", "steps to", "configure", "setup", "create", "list of", "procedure", "process", "set up", "step by step", "instruction", "install", "enable", "register", "initialize", "make", "add", "remove", "delete", "update", "edit"]
+def is_procedural_query(q):
+    ql = q.lower()
+    return any(kw in ql for kw in procedural_keywords)
 
 # Determine if chat input should be disabled
 chat_input_disabled = not st.session_state.embedding_model_loaded or len(st.session_state.vector_store.chunks_data) == 0
@@ -358,39 +444,32 @@ if chat_input_disabled:
     else:
         st.warning("Chat is disabled because no documents are loaded. Please upload and process documents first.")
 
-# Chat input with conditional enabling
-user_query = st.chat_input(
-    "Ask a question...",
-    disabled=chat_input_disabled
-)
+# After chat_input_disabled is set, display persistent error if present
+if st.session_state.last_load_error_message:
+    st.error(st.session_state.last_load_error_message)
 
 # Process user query and generate response
 if not handled_chapter_summary:
     # Add the user query to chat history
     st.session_state.chat_history.append({"role": "user", "content": user_query})
-
     # Display user message
     with st.chat_message("user"):
         st.markdown(user_query)
-
     # Generate assistant response with comprehensive error handling
     with st.chat_message("assistant"):
         with st.spinner("Thinking..."):
             try:
-                # Check system prerequisites
                 if not st.session_state.embedding_model_loaded:
                     assistant_response = "Sorry, I cannot process your question because the embedding model is not loaded."
                 elif len(st.session_state.vector_store.chunks_data) == 0:
                     assistant_response = "Sorry, I don't have any documents loaded to answer your question. Please upload and process some documents first."
                 else:
-                    # Generate query embedding with error handling
                     try:
                         query_embedding = embedding_model.encode([user_query])[0]
                     except Exception as e:
                         st.error(f"Error generating query embedding: {e}")
                         assistant_response = "Sorry, I encountered an error while processing your question."
                     else:
-                        # Enhanced adaptive retrieval: use larger k for broad/complex queries
                         broad_keywords = [
                             'summarize', 'overview', 'all', 'chapter', 'section',
                             'explain', 'describe', 'how does', 'what is', 'deep dive'
@@ -400,24 +479,80 @@ if not handled_chapter_summary:
                             k_value = max(context_depth, 15)
                         else:
                             k_value = context_depth
-                        retrieved_chunks = st.session_state.vector_store.search(query_embedding, k=k_value)
-
-                        if retrieved_chunks:
-                            assistant_response = generate_answer_with_gemini(user_query, retrieved_chunks)
-                            retrieval_metrics = calculate_retrieval_metrics(user_query, retrieved_chunks, query_embedding)
-                            response_metrics = calculate_response_metrics(assistant_response, user_query, retrieved_chunks)
-                            st.session_state.last_query_metrics = {
-                                'retrieval': retrieval_metrics,
-                                'response': response_metrics,
-                                'query': user_query,
-                                'timestamp': str(uuid.uuid4())[:8]
-                            }
+                        # Before hybrid_search, rewrite the user_query
+                        rewritten_query = rewrite_query(user_query)
+                        # --- Improved Procedural context expansion ---
+                        if is_procedural_query(user_query):
+                            candidate_chunks = hybrid_search(rewritten_query, st.session_state.vector_store, st.session_state.vector_store.chunks_data, embedding_model, k_semantic=10, k_keyword=10, candidate_pool_size=30)
+                            reranked_chunks = rerank_chunks(rewritten_query, candidate_chunks, top_k_reranked=context_depth)
+                            # Contextual Section Expansion
+                            # Find dominant chapter_number or section_heading
+                            from collections import Counter
+                            chapter_numbers = [c.get('chapter_number') for c in reranked_chunks if c.get('chapter_number')]
+                            section_headings = [c.get('section_heading') for c in reranked_chunks if c.get('section_heading')]
+                            dominant_chapter = None
+                            dominant_section = None
+                            if chapter_numbers:
+                                dominant_chapter = Counter(chapter_numbers).most_common(1)[0][0]
+                            if section_headings:
+                                dominant_section = Counter(section_headings).most_common(1)[0][0]
+                            expanded_chunks = []
+                            if dominant_section:
+                                expanded_chunks = [c for c in st.session_state.vector_store.chunks_data if c.get('section_heading') == dominant_section]
+                            elif dominant_chapter:
+                                expanded_chunks = [c for c in st.session_state.vector_store.chunks_data if c.get('chapter_number') == dominant_chapter]
+                            if not expanded_chunks:
+                                expanded_chunks = reranked_chunks
+                            retrieved_chunks = expanded_chunks
                         else:
-                            assistant_response = "I couldn't find any relevant information in the loaded documents to answer your question."
-                            st.session_state.last_query_metrics = None
-
+                            candidate_chunks = hybrid_search(rewritten_query, st.session_state.vector_store, st.session_state.vector_store.chunks_data, embedding_model, k_semantic=context_depth, k_keyword=context_depth, candidate_pool_size=30)
+                            retrieved_chunks = rerank_chunks(rewritten_query, candidate_chunks, top_k_reranked=context_depth)
+                        # --- Caching for procedural/complex queries ---
+                        doc_id = None
+                        section_key = None
+                        if retrieved_chunks:
+                            doc_id = retrieved_chunks[0].get('doc_id')
+                            section_key = retrieved_chunks[0].get('section_heading') or retrieved_chunks[0].get('section_title') or retrieved_chunks[0].get('chapter_title')
+                        answer_cache = None
+                        if is_procedural_query(user_query) and doc_id:
+                            answer_cache = load_answer_cache(doc_id, user_query, section_key)
+                        if answer_cache:
+                            assistant_response = answer_cache
+                        else:
+                            if retrieved_chunks:
+                                # Prompt Compression if context is too large
+                                context_text = '\n\n'.join([c.get('content', '') for c in retrieved_chunks])
+                                from utils import estimate_tokens
+                                if estimate_tokens(context_text) > 50000:
+                                    compressed_context = compress_context(context_text, rewritten_query)
+                                    # Replace content in retrieved_chunks with compressed context as a single chunk
+                                    retrieved_chunks = [{
+                                        'content': compressed_context,
+                                        'doc_id': doc_id,
+                                        'chunk_id': 'compressed',
+                                        'embedding': None
+                                    }]
+                                # Use new structured answer function
+                                assistant_response = generate_structured_answer_with_gemini(
+                                    rewritten_query, retrieved_chunks, query_embedding, st.session_state.vector_store.chunks_data, rerank_top_k=context_depth
+                                )
+                                if is_procedural_query(user_query) and doc_id:
+                                    save_answer_cache(doc_id, user_query, assistant_response, section_key)
+                                retrieval_metrics = calculate_retrieval_metrics(user_query, retrieved_chunks, query_embedding)
+                                response_metrics = calculate_response_metrics(assistant_response, user_query, retrieved_chunks)
+                                st.session_state.last_query_metrics = {
+                                    'retrieval': retrieval_metrics,
+                                    'response': response_metrics,
+                                    'query': user_query,
+                                    'timestamp': str(uuid.uuid4())[:8]
+                                }
+                            else:
+                                assistant_response = "I couldn't find any relevant information in the loaded documents to answer your question."
+                                st.session_state.last_query_metrics = None
+                # --- Insufficient information feedback ---
+                if any(kw in assistant_response.lower() for kw in ["not enough information", "insufficient information", "could not find enough", "not found in the document context", "i couldn't find any relevant information"]):
+                    st.warning("The system could not find enough information in the loaded documents to answer your question. Please try rephrasing or check if the relevant section is present.")
                 st.markdown(assistant_response)
-
                 if st.session_state.last_query_metrics and retrieved_chunks:
                     with st.expander("📊 Query Performance Metrics", expanded=False):
                         col1, col2 = st.columns(2)
@@ -783,22 +918,3 @@ if st.session_state.chapter_summaries or st.session_state.section_summaries:
                             [c for c in st.session_state.vector_store.chunks_data if c.get('section_title') == section],
                             summary_prompt
                         )
-
-handled_chapter_summary = False
-import re
-# Replace with safe handling
-user_query_str = user_query if isinstance(user_query, str) else (str(user_query) if user_query is not None else "")
-user_query_lower = user_query_str.lower()
-chapter_match = re.match(r"summarize chapter (\d+)", user_query_lower)
-if chapter_match:
-    chapter_num = chapter_match.group(1)
-    chapter_chunks = [c for c in st.session_state.vector_store.chunks_data if c.get('chapter_number') == chapter_num]
-    if chapter_chunks:
-        chapter_title = chapter_chunks[0].get('chapter_title', f'Chapter {chapter_num}')
-        summary_prompt = f"Summarize the following 'Chapter {chapter_num}: {chapter_title}' content. Provide a comprehensive overview, highlighting key concepts, main arguments, and important takeaways. Use headings and bullet points for clarity."
-        assistant_response = iterative_summarize_chunks(chapter_chunks, summary_prompt)
-    else:
-        assistant_response = f"No content found for Chapter {chapter_num}."
-    st.markdown(assistant_response)
-    st.session_state.chat_history.append({"role": "assistant", "content": assistant_response})
-    handled_chapter_summary = True_

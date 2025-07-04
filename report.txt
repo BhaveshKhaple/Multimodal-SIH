@@ -1,0 +1,118 @@
+RAG Prototype Project Report
+===========================
+
+1. Project Overview
+-------------------
+The RAG Prototype is a document Q&A and summarization system designed for technical documentation, with a focus on SAP Field Service Management (FSM) and similar complex domains. The system leverages hybrid retrieval (semantic + keyword), advanced reranking, and LLM-based answer synthesis to provide highly accurate, contextually grounded answers with source citations.
+
+2. Problem Statement
+--------------------
+- Inaccurate or incomplete answers for procedural and technical queries.
+- Poor retrieval of relevant document sections, especially for configuration names and step-by-step instructions.
+- Inability to robustly extract and utilize Table of Contents (TOC) and tabular data.
+- Lack of transparency in system performance and answer quality.
+
+3. Metrics Used
+---------------
+- Retrieval Metrics:
+  - Average Similarity: Mean cosine similarity between query and retrieved chunks.
+  - Retrieval Accuracy: Proportion of retrieved chunks above a similarity threshold.
+  - Precision@K: Proportion of top-K retrieved chunks that are relevant.
+  - Semantic Coherence: Consistency among retrieved chunks and with the query.
+- Response Metrics:
+  - Response Accuracy: Alignment of answer with query terms and structure.
+  - Context Utilization: Proportion of retrieved context actually used in the answer.
+  - Answer Completeness: Coverage and structure of the answer relative to the query.
+  - Estimated Reading Time: Based on word count.
+- System Metrics:
+  - Total Documents/Chunks: Number of unique documents and text chunks.
+  - Embedding Quality: Proportion of chunks with valid embeddings.
+  - Data Quality: Proportion of chunks with non-empty content.
+  - System Health/Readiness: Composite score based on data and embedding quality.
+
+4. Challenges Faced
+-------------------
+- Retrieval Failures: Early versions relied solely on semantic search, missing exact matches for technical terms.
+- TOC and Structure Extraction: Difficulty in robustly parsing TOC and document structure from PDFs.
+- Tabular Data Handling: Extracting, merging, and presenting tables from fragmented or multi-page sources.
+- Procedural Context: Ensuring all steps of a procedure are retrieved and presented in order.
+- Prompt Engineering: LLMs sometimes added filler, hallucinated, or failed to cite sources.
+- Context Size: Large sections could exceed LLM context windows, requiring compression.
+- Testing and Validation: Ensuring the system works across a variety of document types and query styles.
+
+5. Strategy and Solutions
+-------------------------
+- Hybrid Retrieval: Combined BM25 keyword search with semantic vector search to maximize recall for both broad and specific queries.
+- Reranking: Used a cross-encoder model to rerank candidate chunks for precise relevance.
+- Query Rewriting: Leveraged Gemini 1.5 Flash to rewrite/expand user queries for optimal retrieval.
+- Contextual Section Expansion: For procedural queries, expanded context to include all chunks from the dominant section or chapter.
+- Prompt Compression: Used Gemini to condense large contexts, preserving only the most relevant information.
+- Advanced Prompt Engineering: Crafted hyper-specific prompts for the LLM to enforce directness, strict context boundaries, tabular precision, citation, and procedural clarity.
+- TOC and Table Extraction: Improved PDF parsing to extract TOC, chapters, sections, and tables, including multi-line headers and merged cells.
+- Metrics Dashboard: Provided real-time feedback on system and query performance.
+
+6. System Flow Chart
+--------------------
+
+```mermaid
+flowchart TD
+    A[User Query] --> B[Query Rewriting (Gemini)]
+    B --> C[Hybrid Retrieval (BM25 + Semantic)]
+    C --> D[Reranker (Cross-Encoder)]
+    D --> E{Procedural?}
+    E -- Yes --> F[Contextual Section Expansion]
+    E -- No --> G[Top Reranked Chunks]
+    F --> H{Context Size > Threshold?}
+    G --> H
+    H -- Yes --> I[Prompt Compression (Gemini)]
+    H -- No --> J[Use Context as-is]
+    I --> K[LLM Answer Generation (Gemini)]
+    J --> K
+    K --> L[Answer + Citations + Metrics]
+```
+
+7. Database/Storage Design
+--------------------------
+- Embeddings Directory: Stores pickled lists of chunk dictionaries, each with:
+  - content, doc_id, chunk_id, embedding, page_number, chapter_title, section_title, is_table_chunk, table_data, etc.
+- Summaries Directory: Caches chapter/section summaries and procedural answers for efficiency.
+- Session State (in Streamlit): Tracks loaded embeddings, chat history, metrics, and TOC data.
+
+Relevant Fields in Chunk Metadata:
+- content: The text of the chunk.
+- doc_id, chunk_id: Unique identifiers.
+- embedding: Vector representation.
+- page_number, chapter_title, chapter_number, section_title, section_heading: Structural metadata.
+- is_table_chunk, table_data, table_headers: For tabular data.
+- source: Original filename.
+
+8. Test Results & Validation
+----------------------------
+- Test Setup: Used test_setup.py to verify:
+  - File structure and required directories.
+  - Package imports and environment variables.
+  - Embedding model and Gemini API connectivity.
+- Manual Testing:
+  - Procedural Queries: System correctly retrieved and presented all steps, with citations.
+  - Tabular Queries: Extracted and displayed relevant tables in markdown, with page references.
+  - TOC/Section Queries: Accurately listed chapters/sections and summarized content.
+  - Broad vs. Specific: Hybrid retrieval ensured both types of queries were handled.
+  - Performance: Metrics dashboard reflected improvements in retrieval and response accuracy.
+- Edge Cases:
+  - Large documents were successfully compressed for LLM input.
+  - Missing or malformed TOC/tables were handled gracefully with user feedback.
+
+9. Accuracy and System Health
+-----------------------------
+- System Health: Improved from "Fair" to "Excellent" as measured by the dashboard, with overall readiness >80% after hybrid and reranking implementation.
+- Retrieval Accuracy: Increased due to hybrid search and reranking.
+- Response Accuracy: Improved with prompt engineering and context expansion.
+- User Feedback: Answers are now more direct, complete, and always cite sources.
+
+10. Key Learnings and Recommendations
+-------------------------------------
+- Hybrid retrieval and reranking are essential for technical Q&A.
+- Prompt engineering must be extremely specific for LLMs to avoid hallucination and ensure citation.
+- Procedural and tabular queries require special handling for context expansion and answer formatting.
+- Continuous metrics tracking and user feedback loops are vital for system improvement.
+- Robust error handling and modular design make the system production-ready.
