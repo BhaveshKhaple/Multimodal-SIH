@@ -955,6 +955,32 @@ def highlight_table_cells(table_data, headers, query):
         highlighted.append(new_row)
     return highlighted
 
+def is_table_query(query: str) -> bool:
+    """
+    Determine if a query is asking for tabular data.
+    
+    Args:
+        query (str): The user query
+        
+    Returns:
+        bool: True if the query is asking for tabular data
+    """
+    table_query_keywords = ["table", "list", "fields", "columns", "parameters", "matrix", "mapping"]
+    return any(kw in query.lower() for kw in table_query_keywords)
+
+def is_procedural_query(query: str) -> bool:
+    """
+    Determine if a query is asking for procedural steps.
+    
+    Args:
+        query (str): The user query
+        
+    Returns:
+        bool: True if the query is asking for procedural steps
+    """
+    procedural_keywords = ["how to", "steps to", "configure", "setup", "create", "procedure", "process", "set up", "step by step", "instruction", "install", "enable", "register", "initialize", "make", "add", "remove", "delete", "update", "edit"]
+    return any(kw in query.lower() for kw in procedural_keywords)
+
 def generate_answer_with_gemini(query: str, context_chunks: list, query_embedding: np.ndarray, all_chunks: list, rerank_top_k: int = 7) -> str:
     """
     Generate a hyper-direct, context-bound answer with Gemini, with special handling for tabular and procedural queries.
@@ -964,10 +990,8 @@ def generate_answer_with_gemini(query: str, context_chunks: list, query_embeddin
     - Citation: Cite page number(s) after each fact.
     - Procedural: List steps as numbered points, exactly as in doc.
     """
-    table_query_keywords = ["table", "list", "fields", "columns", "parameters", "matrix", "mapping"]
-    procedural_keywords = ["how to", "steps to", "configure", "setup", "create", "procedure", "process", "set up", "step by step", "instruction", "install", "enable", "register", "initialize", "make", "add", "remove", "delete", "update", "edit"]
-    is_table_query = any(kw in query.lower() for kw in table_query_keywords)
-    is_procedural_query = any(kw in query.lower() for kw in procedural_keywords)
+    is_table_query_result = is_table_query(query)
+    is_procedural_query_result = is_procedural_query(query)
     # 1. Rerank top-K chunks
     reranked_chunks = rerank_chunks(query, context_chunks, top_k_reranked=rerank_top_k)
     # 2. If no high-confidence match, trigger a broader re-retrieval
@@ -976,7 +1000,7 @@ def generate_answer_with_gemini(query: str, context_chunks: list, query_embeddin
         reranked_chunks = rerank_chunks(query, all_chunks, top_k_reranked=rerank_top_k)
     # 3. Table-aware answer synthesis (cross-chunk, horizontal stitching)
     table_chunks = [c for c in reranked_chunks if c.get('is_table_chunk') and c.get('table_data')]
-    if is_table_query and table_chunks:
+    if is_table_query_result and table_chunks:
         stitched_tables = stitch_horizontal_tables(table_chunks)
         best_table = max(stitched_tables, key=lambda t: table_confidence_score(t), default=None)
         confidence = table_confidence_score(best_table) if best_table else 0.0
@@ -1005,40 +1029,40 @@ def generate_answer_with_gemini(query: str, context_chunks: list, query_embeddin
         page_str = f"p.{page+1}" if page is not None else "?"
         context_md += f"### 🔹 {section}\n- {chunk['content']}\n> (from section {section}, {page_str})\n\n"
     # Prompt engineering
-#     prompt = f"""
-# You are an expert technical assistant. Your answer must follow these rules:
-# - **Begin directly with the answer. Do NOT add conversational filler or introductions.**
-# - **Extract information ONLY from the 'Document Context' below. If information is not found, state: 'Information not found in the provided document context.'**
-# - **For tabular data, re-present the relevant portions of the table directly using Markdown table format, or as a concise list of key-value pairs. Do not describe the table; extract its content.**
-# - **For procedural steps, list them using numbered points, exactly as found in the document.**
-# - **After each fact, step, or table row, cite the original page number(s) from the document in parentheses. Example: (p.12)**
-# - **Do NOT use any information not present in the Document Context.**
-# - **Be extremely direct and precise.**
+    prompt = f"""
+You are an expert technical assistant. Your answer must follow these rules:
+- **Begin directly with the answer. Do NOT add conversational filler or introductions.**
+- **Extract information ONLY from the 'Document Context' below. If information is not found, state: 'Information not found in the provided document context.'**
+- **For tabular data, re-present the relevant portions of the table directly using Markdown table format, or as a concise list of key-value pairs. Do not describe the table; extract its content.**
+- **For procedural steps, list them using numbered points, exactly as found in the document.**
+- **After each fact, step, or table row, cite the original page number(s) from the document in parentheses. Example: (p.12)**
+- **Do NOT use any information not present in the Document Context.**
+- **Be extremely direct and precise.**
 
-# User Query: {query}
-
-# Document Context:
-# {context_md}
-# """
-
-    prompt = f"""You are a helpful, professional, and clear technical expert, dedicated to guiding the user through complex documentation. Your primary goal is to answer the 'User Query' directly and concisely, drawing *only* from the 'Document Context' provided.
-
-Strict Instructions for a Human-like and Accurate Response:
-1.  **Direct & Professional Answer:** Begin your response directly with the answer to the question. Use clear, concise, and professional language. Avoid overly robotic or overly casual phrasing.
-2.  **Context Bound & Cited:** Refer *solely* to the 'Document Context'. Do NOT use outside knowledge or infer beyond the given text. For *every piece of information* provided, cite the original page number(s) from the document immediately after the relevant phrase or sentence.
-3.  **Tabular Data Clarity:** If the 'Document Context' contains tables relevant to the query, extract the specific data points requested or relevant rows/columns and present them clearly (e.g., as a markdown table or structured list). Do not just describe the table's existence.
-4.  **Procedural Steps:** For procedural instructions or 'how-to' questions, list the steps clearly using numbered lists or bullet points.
-5.  **Nuance & Confidence:** If the information's certainty is not absolute based on the context, use cautious phrasing like 'It appears that...', 'The document suggests...', or 'Based on the provided information, it seems...'. If the document does not contain the answer, state that clearly and concisely, e.g., "The document does not provide information on...".
-6.  **Vary Phrasing:** Vary sentence structure and vocabulary to enhance readability and natural flow. Avoid repetitive sentence beginnings.
+User Query: {query}
 
 Document Context:
 {context_md}
-
-User Query:
-{query}
-
-Answer (professional, clear, and directly from context, with citations):
 """
+
+#     prompt = f"""You are a helpful, professional, and clear technical expert, dedicated to guiding the user through complex documentation. Your primary goal is to answer the 'User Query' directly and concisely, drawing *only* from the 'Document Context' provided.
+
+# Strict Instructions for a Human-like and Accurate Response:
+# 1.  **Direct & Professional Answer:** Begin your response directly with the answer to the question. Use clear, concise, and professional language. Avoid overly robotic or overly casual phrasing.
+# 2.  **Context Bound & Cited:** Refer *solely* to the 'Document Context'. Do NOT use outside knowledge or infer beyond the given text. For *every piece of information* provided, cite the original page number(s) from the document immediately after the relevant phrase or sentence.
+# 3.  **Tabular Data Clarity:** If the 'Document Context' contains tables relevant to the query, extract the specific data points requested or relevant rows/columns and present them clearly (e.g., as a markdown table or structured list). Do not just describe the table's existence.
+# 4.  **Procedural Steps:** For procedural instructions or 'how-to' questions, list the steps clearly using numbered lists or bullet points.
+# 5.  **Nuance & Confidence:** If the information's certainty is not absolute based on the context, use cautious phrasing like 'It appears that...', 'The document suggests...', or 'Based on the provided information, it seems...'. If the document does not contain the answer, state that clearly and concisely, e.g., "The document does not provide information on...".
+# 6.  **Vary Phrasing:** Vary sentence structure and vocabulary to enhance readability and natural flow. Avoid repetitive sentence beginnings.
+
+# Document Context:
+# {context_md}
+
+# User Query:
+# {query}
+
+# Answer (professional, clear, and directly from context, with citations):
+# """
     model = genai.GenerativeModel('gemini-1.5-flash')
     response = model.generate_content(prompt)
     if response and response.text:

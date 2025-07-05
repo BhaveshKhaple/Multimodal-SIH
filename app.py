@@ -46,7 +46,10 @@ from utils import (
     hybrid_search,
     rerank_chunks,
     rewrite_query,
-    compress_context
+    compress_context,
+    is_table_query,
+    table_confidence_score,
+    stitch_horizontal_tables
 )
 
 # =============================================================================
@@ -506,7 +509,14 @@ if not handled_chapter_summary:
                             retrieved_chunks = expanded_chunks
                         else:
                             candidate_chunks = hybrid_search(rewritten_query, st.session_state.vector_store, st.session_state.vector_store.chunks_data, embedding_model, k_semantic=context_depth, k_keyword=context_depth, candidate_pool_size=30)
+                            # DEBUG: Log candidate chunks
+                            print(f"[DEBUG] Original Query: {user_query}")
+                            print(f"[DEBUG] Rewritten Query: {rewritten_query}")
+                            print(f"[DEBUG] Candidate Chunks: {len(candidate_chunks)}")
+                            print(f"[DEBUG] Candidate Chunk IDs: {[c.get('chunk_id') for c in candidate_chunks]}")
                             retrieved_chunks = rerank_chunks(rewritten_query, candidate_chunks, top_k_reranked=context_depth)
+                            print(f"[DEBUG] Reranked Chunks: {len(retrieved_chunks)}")
+                            print(f"[DEBUG] Reranked Chunk IDs: {[c.get('chunk_id') for c in retrieved_chunks]}")
                         # --- Caching for procedural/complex queries ---
                         doc_id = None
                         section_key = None
@@ -522,6 +532,8 @@ if not handled_chapter_summary:
                             if retrieved_chunks:
                                 # Prompt Compression if context is too large
                                 context_text = '\n\n'.join([c.get('content', '') for c in retrieved_chunks])
+                                print(f"[DEBUG] Context passed to LLM (first 500 chars): {context_text[:500]}")
+                                print(f"[DEBUG] Number of Chunks in Context: {len(retrieved_chunks)}")
                                 from utils import estimate_tokens
                                 if estimate_tokens(context_text) > 50000:
                                     compressed_context = compress_context(context_text, rewritten_query)
