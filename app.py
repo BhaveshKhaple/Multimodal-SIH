@@ -473,23 +473,15 @@ if not handled_chapter_summary:
                         st.error(f"Error generating query embedding: {e}")
                         assistant_response = "Sorry, I encountered an error while processing your question."
                     else:
-                        broad_keywords = [
-                            'summarize', 'overview', 'all', 'chapter', 'section',
-                            'explain', 'describe', 'how does', 'what is', 'deep dive'
-                        ]
-                        user_query_str = user_query if isinstance(user_query, str) else (str(user_query) if user_query is not None else "")
-                        if any(word in user_query_str.lower() for word in broad_keywords):
-                            k_value = max(context_depth, 15)
-                        else:
-                            k_value = context_depth
-                        # Before hybrid_search, rewrite the user_query
+                        # --- NEW LOGIC: QUERY REWRITE, CONTEXTUAL SECTION EXPANSION, PROMPT COMPRESSION ---
+                        # Step 1: Rewrite the user query for optimal retrieval
                         rewritten_query = rewrite_query(user_query)
-                        # --- Improved Procedural context expansion ---
+
+                        # Step 2: Hybrid retrieval and reranking
                         if is_procedural_query(user_query):
                             candidate_chunks = hybrid_search(rewritten_query, st.session_state.vector_store, st.session_state.vector_store.chunks_data, embedding_model, k_semantic=10, k_keyword=10, candidate_pool_size=30)
                             reranked_chunks = rerank_chunks(rewritten_query, candidate_chunks, top_k_reranked=context_depth)
-                            # Contextual Section Expansion
-                            # Find dominant chapter_number or section_heading
+                            # Step 3: Contextual Section Expansion
                             from collections import Counter
                             chapter_numbers = [c.get('chapter_number') for c in reranked_chunks if c.get('chapter_number')]
                             section_headings = [c.get('section_heading') for c in reranked_chunks if c.get('section_heading')]
@@ -509,14 +501,19 @@ if not handled_chapter_summary:
                             retrieved_chunks = expanded_chunks
                         else:
                             candidate_chunks = hybrid_search(rewritten_query, st.session_state.vector_store, st.session_state.vector_store.chunks_data, embedding_model, k_semantic=context_depth, k_keyword=context_depth, candidate_pool_size=30)
-                            # DEBUG: Log candidate chunks
-                            print(f"[DEBUG] Original Query: {user_query}")
-                            print(f"[DEBUG] Rewritten Query: {rewritten_query}")
-                            print(f"[DEBUG] Candidate Chunks: {len(candidate_chunks)}")
-                            print(f"[DEBUG] Candidate Chunk IDs: {[c.get('chunk_id') for c in candidate_chunks]}")
                             retrieved_chunks = rerank_chunks(rewritten_query, candidate_chunks, top_k_reranked=context_depth)
-                            print(f"[DEBUG] Reranked Chunks: {len(retrieved_chunks)}")
-                            print(f"[DEBUG] Reranked Chunk IDs: {[c.get('chunk_id') for c in retrieved_chunks]}")
+
+                        # Step 4: Prompt Compression if context is too large
+                        from utils import estimate_tokens
+                        context_text = '\n\n'.join([c.get('content', '') for c in retrieved_chunks])
+                        if estimate_tokens(context_text) > 50000:
+                            compressed_context = compress_context(context_text, rewritten_query)
+                            retrieved_chunks = [{
+                                'content': compressed_context,
+                                'doc_id': retrieved_chunks[0].get('doc_id') if retrieved_chunks else None,
+                                'chunk_id': 'compressed',
+                                'embedding': None
+                            }]
                         # --- Caching for procedural/complex queries ---
                         doc_id = None
                         section_key = None
@@ -530,20 +527,6 @@ if not handled_chapter_summary:
                             assistant_response = answer_cache
                         else:
                             if retrieved_chunks:
-                                # Prompt Compression if context is too large
-                                context_text = '\n\n'.join([c.get('content', '') for c in retrieved_chunks])
-                                print(f"[DEBUG] Context passed to LLM (first 500 chars): {context_text[:500]}")
-                                print(f"[DEBUG] Number of Chunks in Context: {len(retrieved_chunks)}")
-                                from utils import estimate_tokens
-                                if estimate_tokens(context_text) > 50000:
-                                    compressed_context = compress_context(context_text, rewritten_query)
-                                    # Replace content in retrieved_chunks with compressed context as a single chunk
-                                    retrieved_chunks = [{
-                                        'content': compressed_context,
-                                        'doc_id': doc_id,
-                                        'chunk_id': 'compressed',
-                                        'embedding': None
-                                    }]
                                 # Use new structured answer function
                                 assistant_response = generate_structured_answer_with_gemini(
                                     rewritten_query, retrieved_chunks, query_embedding, st.session_state.vector_store.chunks_data, rerank_top_k=context_depth

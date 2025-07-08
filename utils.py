@@ -156,9 +156,10 @@ def load_document(file_path: str) -> Tuple[Optional[str], Optional[list], Option
                         except Exception as e:
                             print(f"Warning: Could not extract text from page {page_num + 1}: {e}")
                             continue
-                # --- Robust TOC Extraction ---
+                # --- Robust TOC Extraction (Enhanced) ---
                 toc_found = False
                 toc_lines = []
+                # Try to find explicit TOC first
                 for page_num, page_text in pages_text[:15]:
                     if not toc_found and re.search(r"table of contents|contents", page_text, re.IGNORECASE):
                         toc_found = True
@@ -172,11 +173,20 @@ def load_document(file_path: str) -> Tuple[Optional[str], Optional[list], Option
                             toc_lines.extend(lines[start_idx:])
                         continue
                     elif toc_found:
+                        # Heuristic: stop at first real section/chapter
                         if re.search(r"introduction|overview|chapter 1|^1 ", page_text, re.IGNORECASE):
                             break
                         toc_lines.extend(page_text.splitlines())
+                # If no explicit TOC, look for a numbered list TOC in first 3 pages
+                if not toc_lines:
+                    for page_num, page_text in pages_text[:3]:
+                        lines = page_text.splitlines()
+                        numbered_lines = [l for l in lines if re.match(r"^\s*\d+(?:\.\d+)*[ .\t]+.+\s+\d+\s*$", l)]
+                        if len(numbered_lines) >= 3:  # Heuristic: at least 3 TOC-like lines
+                            toc_lines = numbered_lines
+                            break
                 # Enhanced TOC regex: supports dotted lines, variable whitespace, section numbers
-                toc_entry_pattern = re.compile(r'^(\d+(?:\.\d+)*)(?:\s+|\s*\.\s*)+(.+?)(?:\s*\.\s*)+(\d+)$')
+                toc_entry_pattern = re.compile(r'^\s*(\d+(?:\.\d+)*)(?:\s+|\s*[.·•]+\s*)+(.+?)(?:\s*[.·•]+\s*)+(\d+)\s*$')
                 for line in toc_lines:
                     match = toc_entry_pattern.match(line.strip())
                     if match:
@@ -185,7 +195,7 @@ def load_document(file_path: str) -> Tuple[Optional[str], Optional[list], Option
                 # Fallback: try to infer TOC if not found
                 if not toc_data:
                     inferred_toc = []
-                    heading_pattern = re.compile(r'^(\d+(?:\.\d+)*)(?:\s+)([A-Za-z].{3,})', re.MULTILINE)
+                    heading_pattern = re.compile(r'^\s*(\d+(?:\.\d+)*)(?:\s+)([A-Za-z].{3,})', re.MULTILINE)
                     for page_num, page_text in pages_text[:20]:
                         for match in heading_pattern.finditer(page_text):
                             number, title = match.groups()
@@ -334,7 +344,7 @@ def chunk_document(text: str, doc_id: str, filename: str, chunk_size: int = 500,
                 toc_page_map[p] = entry
     heading_map = {}
     if not toc_data and structured_pages:
-        heading_pattern = re.compile(r'^(\d+(?:\.\d+)*)(?:\s+)([A-Za-z].{3,})', re.MULTILINE)
+        heading_pattern = re.compile(r'^\s*(\d+(?:\.\d+)*)(?:\s+)([A-Za-z].{3,})', re.MULTILINE)
         for page in structured_pages:
             for match in heading_pattern.finditer(page['page_text']):
                 number, title = match.groups()
@@ -361,18 +371,30 @@ def chunk_document(text: str, doc_id: str, filename: str, chunk_size: int = 500,
                     section_title = page.get('section_title')
                     break
         # Use TOC to assign chapter/section metadata
-        if toc_data and page_number is not None and (page_number + 1) in toc_page_map:
-            toc_entry = toc_page_map[page_number + 1]
-            chapter_number = toc_entry['number']
-            chapter_title = toc_entry['title']
+        if toc_data and page_number is not None:
+            # Find the closest TOC entry whose page is <= page_number+1
+            toc_entry = None
+            for entry in reversed(sorted(toc_data, key=lambda x: x['page'])):
+                if entry['page'] <= (page_number + 1):
+                    toc_entry = entry
+                    break
+            if toc_entry:
+                chapter_number = toc_entry['number']
+                chapter_title = toc_entry['title']
         # Fallback: use heading_map if no TOC
         if not toc_data and page_number is not None and page_number in heading_map:
             chapter_number = heading_map[page_number]['number']
             chapter_title = heading_map[page_number]['title']
         # Extract sub-section heading from chunk content (e.g., 2.1 Some Subsection)
-        subsection_match = re.match(r'^(\d+\.\d+)\s+(.+)', chunk_content.strip())
+        subsection_match = re.match(r'^\s*(\d+\.\d+)\s+(.+)', chunk_content.strip())
         if subsection_match:
-            section_heading = subsection_match.group(0)
+            section_heading = subsection_match.group(0).strip()
+        # Try to match section_heading from TOC if not found
+        if toc_data and not section_heading and page_number is not None:
+            for entry in toc_data:
+                if entry['page'] == (page_number + 1) and re.match(r'^\d+\.\d+', entry['number']):
+                    section_heading = f"{entry['number']} {entry['title']}"
+                    break
         # Heuristic for tabular data: high density of short lines, delimiters, or columns
         lines = chunk_content.splitlines()
         short_lines = [l for l in lines if len(l.strip()) > 0 and len(l.strip()) < 40]
@@ -775,7 +797,13 @@ class InMemoryVectorStore:
 
 def rerank_chunks(query: str, chunks_to_rerank: list, top_k_reranked: int = 7) -> list:
     """
-    Use a cross-encoder to rerank candidate chunks for a query. Returns the top_k_reranked most relevant chunks.
+    Reranker: Uses a cross-encoder to score and select the most relevant chunks from a candidate pool.
+    Args:
+        query (str): The user query string.
+        chunks_to_rerank (list): Candidate chunk dicts to rerank.
+        top_k_reranked (int): Number of top reranked results to return.
+    Returns:
+        list: Top reranked chunk dicts, sorted by cross-encoder relevance.
     """
     if not chunks_to_rerank or not query or reranker_model is None:
         return chunks_to_rerank[:top_k_reranked]
@@ -1028,41 +1056,26 @@ def generate_answer_with_gemini(query: str, context_chunks: list, query_embeddin
         page = chunk.get('page_number')
         page_str = f"p.{page+1}" if page is not None else "?"
         context_md += f"### 🔹 {section}\n- {chunk['content']}\n> (from section {section}, {page_str})\n\n"
-    # Prompt engineering
+    # --- NEW PROMPT (Persona, Tone, and Structure Directives) ---
     prompt = f"""
-You are an expert technical assistant. Your answer must follow these rules:
-- **Begin directly with the answer. Do NOT add conversational filler or introductions.**
-- **Extract information ONLY from the 'Document Context' below. If information is not found, state: 'Information not found in the provided document context.'**
-- **For tabular data, re-present the relevant portions of the table directly using Markdown table format, or as a concise list of key-value pairs. Do not describe the table; extract its content.**
-- **For procedural steps, list them using numbered points, exactly as found in the document.**
-- **After each fact, step, or table row, cite the original page number(s) from the document in parentheses. Example: (p.12)**
-- **Do NOT use any information not present in the Document Context.**
-- **Be extremely direct and precise.**
+You are a helpful, professional, and clear technical expert, dedicated to guiding the user through complex documentation. Your primary goal is to answer the 'User Query' directly and concisely, drawing *only* from the 'Document Context' provided, answer should be human like and not robotic.
 
-User Query: {query}
+Strict Instructions for a Human-like and Accurate Response:
+1.  **Direct & Professional Answer:** Begin your response directly with the answer to the question. Use clear, concise, and professional language. Avoid overly robotic or overly casual phrasing.
+2.  **Context Bound & Cited:** Refer *solely* to the 'Document Context'. Do NOT use outside knowledge or infer beyond the given text. For *every piece of information* provided, cite the original page number(s) from the document immediately after the relevant phrase or sentence.
+3.  **Tabular Data Clarity:** If the 'Document Context' contains tables relevant to the query (indicated by is_table_chunk=True in chunk metadata or clear formatting), extract the specific data points requested or relevant rows/columns and present them clearly. You MUST use Markdown table format if appropriate, or a concise list of key-value pairs if not. Do not just describe the table's existence; extract its content.
+4.  **Procedural Steps:** For procedural instructions or 'how-to' questions, list the steps clearly using numbered lists or bullet points, following the original document's flow as closely as possible.
+5.  **Nuance & Confidence:** If the information's certainty is not absolute based on the context, use cautious phrasing like 'It appears that...', 'The document suggests...', or 'Based on the provided information, it seems...'. If the document does not contain the answer, state that clearly and concisely, e.g., "The document does not provide information on...".
+6.  **Vary Phrasing:** Vary sentence structure and vocabulary to enhance readability and natural flow. Avoid repetitive sentence beginnings.
 
-Document Context:
+Document Context (Note: Each chunk might have associated metadata like page numbers):
 {context_md}
+
+User Query:
+{query}
+
+Answer (professional, clear, and directly from context, with citations):
 """
-
-#     prompt = f"""You are a helpful, professional, and clear technical expert, dedicated to guiding the user through complex documentation. Your primary goal is to answer the 'User Query' directly and concisely, drawing *only* from the 'Document Context' provided.
-
-# Strict Instructions for a Human-like and Accurate Response:
-# 1.  **Direct & Professional Answer:** Begin your response directly with the answer to the question. Use clear, concise, and professional language. Avoid overly robotic or overly casual phrasing.
-# 2.  **Context Bound & Cited:** Refer *solely* to the 'Document Context'. Do NOT use outside knowledge or infer beyond the given text. For *every piece of information* provided, cite the original page number(s) from the document immediately after the relevant phrase or sentence.
-# 3.  **Tabular Data Clarity:** If the 'Document Context' contains tables relevant to the query, extract the specific data points requested or relevant rows/columns and present them clearly (e.g., as a markdown table or structured list). Do not just describe the table's existence.
-# 4.  **Procedural Steps:** For procedural instructions or 'how-to' questions, list the steps clearly using numbered lists or bullet points.
-# 5.  **Nuance & Confidence:** If the information's certainty is not absolute based on the context, use cautious phrasing like 'It appears that...', 'The document suggests...', or 'Based on the provided information, it seems...'. If the document does not contain the answer, state that clearly and concisely, e.g., "The document does not provide information on...".
-# 6.  **Vary Phrasing:** Vary sentence structure and vocabulary to enhance readability and natural flow. Avoid repetitive sentence beginnings.
-
-# Document Context:
-# {context_md}
-
-# User Query:
-# {query}
-
-# Answer (professional, clear, and directly from context, with citations):
-# """
     model = genai.GenerativeModel('gemini-1.5-flash')
     response = model.generate_content(prompt)
     if response and response.text:
@@ -1689,6 +1702,13 @@ def keyword_search(query: str, chunks: list, k: int = 10) -> list:
     """
     Perform BM25 keyword search over chunk contents.
     Returns the top-k most relevant chunks based on keyword overlap.
+    Uses rank_bm25 for efficient scoring.
+    Args:
+        query (str): The user query string.
+        chunks (list): List of chunk dicts with 'content'.
+        k (int): Number of top results to return.
+    Returns:
+        list: Top-k most relevant chunk dicts (BM25 score > 0).
     """
     if not chunks or not query:
         return []
@@ -1706,7 +1726,21 @@ def keyword_search(query: str, chunks: list, k: int = 10) -> list:
 
 def hybrid_search(query: str, vector_store, chunks: list, embedding_model, k_semantic: int = 10, k_keyword: int = 10, candidate_pool_size: int = 50) -> list:
     """
-    Perform both semantic (vector) and keyword (BM25) search, combine results, deduplicate, and return a candidate pool.
+    Hybrid Retriever: Combines semantic (vector) and keyword (BM25) search for robust candidate retrieval.
+    1. Runs semantic search (vector_store.search) for top-k_semantic results.
+    2. Runs BM25 keyword search for top-k_keyword results.
+    3. Merges and deduplicates candidates (by chunk_id or content hash).
+    4. Returns up to candidate_pool_size unique candidates for reranking.
+    Args:
+        query (str): The user query string.
+        vector_store: InMemoryVectorStore instance for semantic search.
+        chunks (list): List of all chunk dicts.
+        embedding_model: Embedding model for semantic search.
+        k_semantic (int): Number of semantic results.
+        k_keyword (int): Number of keyword results.
+        candidate_pool_size (int): Max number of candidates to return.
+    Returns:
+        list: Candidate chunk dicts for reranking.
     """
     # Semantic search
     try:

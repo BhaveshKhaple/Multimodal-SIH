@@ -1,0 +1,284 @@
+from pptx import Presentation
+from pptx.util import Inches, Pt
+from pptx.enum.text import PP_ALIGN
+from pptx.dml.color import RGBColor
+
+# Helper to add a slide with title and content
+def add_slide(prs, title, content, bullet_points=None, font_size=28, subpoints=None):
+    slide_layout = prs.slide_layouts[1]  # Title and Content
+    slide = prs.slides.add_slide(slide_layout)
+    title_shape = slide.shapes.title
+    body_shape = slide.shapes.placeholders[1]
+    title_shape.text = title
+    tf = body_shape.text_frame
+    tf.clear()
+    p = tf.add_paragraph()
+    p.text = content
+    p.font.size = Pt(font_size)
+    if bullet_points:
+        for bp in bullet_points:
+            bp_par = tf.add_paragraph()
+            bp_par.text = bp
+            bp_par.level = 0
+            bp_par.font.size = Pt(font_size-4)
+    if subpoints:
+        for i, sublist in enumerate(subpoints):
+            for sp in sublist:
+                sp_par = tf.add_paragraph()
+                sp_par.text = sp
+                sp_par.level = 1
+                sp_par.font.size = Pt(font_size-8)
+
+prs = Presentation()
+
+# 1. Title Slide
+slide = prs.slides.add_slide(prs.slide_layouts[0])
+slide.shapes.title.text = "RAG Prototype: Document Q&A System"
+slide.placeholders[1].text = "A step-by-step guide from basics to advanced\nTeam: RAG Prototype | July 2025"
+
+# 2. Table of Contents
+add_slide(prs, "Table of Contents", "", [
+    "1. Introduction to RAG & Project Goals",
+    "2. Key Concepts: Embeddings, Tokens, LLMs",
+    "3. System Architecture & Workflow",
+    "4. User Interface Overview",
+    "5. Document Processing & Chunking",
+    "6. Embedding Generation & Storage",
+    "7. Hybrid Retrieval & Reranking",
+    "8. Answer Generation & Prompt Engineering",
+    "9. Metrics & Evaluation",
+    "10. Optimization Strategies",
+    "11. Challenges & Solutions",
+    "12. File & Library Changes",
+    "13. Test Results & System Health",
+    "14. Key Learnings & Recommendations"
+])
+
+# 3. Introduction to RAG & Project Goals
+add_slide(prs, "What is RAG?", "Retrieval-Augmented Generation (RAG) combines information retrieval with language models to answer questions using both external documents and LLM reasoning.", [
+    "Retrieves relevant context from documents",
+    "Feeds context to a language model (LLM)",
+    "LLM generates answers grounded in the retrieved context"
+])
+add_slide(prs, "Project Goals", "Build a robust, production-ready Q&A system for technical documents.", [
+    "Accurate answers for procedural and technical queries",
+    "Support for PDF/TXT, tables, and TOC extraction",
+    "User-friendly interface with metrics and feedback"
+])
+
+# 4. Key Concepts: Embeddings, Tokens, LLMs
+add_slide(prs, "What are Embeddings?", "Embeddings are vector representations of text that capture semantic meaning.", [
+    "Used for similarity search (semantic retrieval)",
+    "Generated using models like Sentence Transformers",
+    "Enable fast, meaningful document search"
+])
+add_slide(prs, "What are Tokens?", "Tokens are the basic units of text processed by language models.", [
+    "Words, subwords, or characters",
+    "Token count affects LLM context window and cost",
+    "Tokenization is model-dependent"
+])
+add_slide(prs, "What is an LLM?", "A Large Language Model (LLM) is an AI model trained to understand and generate human language.", [
+    "Examples: Google Gemini, GPT-4",
+    "Can answer questions, summarize, and generate text",
+    "LLMs are used for answer synthesis in RAG"
+])
+
+# 5. System Architecture & Workflow
+add_slide(prs, "System Architecture", "High-level flow of the RAG system:", [
+    "User uploads documents (PDF/TXT)",
+    "Documents are chunked and embedded",
+    "Embeddings stored for fast retrieval",
+    "User asks a question",
+    "Relevant chunks are retrieved (hybrid search)",
+    "Chunks are reranked for relevance",
+    "LLM generates answer using context"
+])
+add_slide(prs, "Workflow Diagram", "See next slide for flowchart.")
+# (Flowchart slide placeholder)
+add_slide(prs, "System Flowchart", "", [
+    "1. User Query → Query Rewriting (Gemini)",
+    "2. Hybrid Retrieval (BM25 + Semantic)",
+    "3. Reranker (Cross-Encoder)",
+    "4. Context Expansion (if procedural)",
+    "5. Prompt Compression (if needed)",
+    "6. LLM Answer Generation (Gemini)",
+    "7. Answer + Citations + Metrics"
+])
+
+# 6. User Interface Overview
+add_slide(prs, "User Interface (UI)", "Streamlit-based web app for easy interaction.", [
+    "Document upload and processing sidebar",
+    "Embedding set management",
+    "Chatbot interface for Q&A",
+    "Metrics dashboard for system health",
+    "Real-time feedback and error handling"
+])
+add_slide(prs, "UI Workflow", "Typical user journey:", [
+    "Upload documents",
+    "Generate embeddings",
+    "Ask questions",
+    "View answers with citations",
+    "Monitor system metrics"
+])
+
+# 7. Document Processing & Chunking
+add_slide(prs, "Document Ingestion", "Supports PDF and TXT files.", [
+    "Extracts text, TOC, chapters, sections",
+    "Handles multi-page and complex documents"
+])
+add_slide(prs, "Chunking Strategy", "Documents are split into manageable chunks for embedding.", [
+    "Each chunk carries metadata: chapter, section, page",
+    "Chunk size and overlap are configurable",
+    "Enables context-aware retrieval"
+])
+
+# 8. Embedding Generation & Storage
+add_slide(prs, "Embedding Generation", "Uses Sentence Transformers to generate semantic embeddings.", [
+    "Embeddings are 384-dimensional vectors",
+    "Batch processing for efficiency",
+    "Embeddings stored in 'embeddings/' directory"
+])
+add_slide(prs, "Embedding Storage", "Embeddings and chunk metadata are saved as pickled files.", [
+    "Each embedding set is named and reloadable",
+    "Supports multiple document sets"
+])
+
+# 9. Hybrid Retrieval & Reranking
+add_slide(prs, "Hybrid Retrieval", "Combines semantic (vector) and keyword (BM25) search.", [
+    "Maximizes recall for both broad and specific queries",
+    "Keyword search for exact matches",
+    "Semantic search for meaning-based retrieval"
+])
+add_slide(prs, "Reranking", "Uses a cross-encoder model to rerank candidate chunks.", [
+    "Improves precision of top results",
+    "Ensures most relevant context is used for answers"
+])
+add_slide(prs, "Context Expansion", "For procedural queries, expands context to include all steps from the dominant section or chapter.", [
+    "Ensures complete, ordered answers",
+    "Handles step-by-step instructions"
+])
+
+# 10. Answer Generation & Prompt Engineering
+add_slide(prs, "Answer Generation", "LLM (Gemini) generates answers using retrieved context.", [
+    "Strict context: Only uses retrieved chunks",
+    "Cites page numbers for each fact",
+    "Handles tabular and procedural queries"
+])
+add_slide(prs, "Prompt Engineering", "Specialized prompts enforce directness, citation, and structure.", [
+    "No filler or hallucination",
+    "Markdown tables for tabular data",
+    "Numbered lists for procedures"
+])
+add_slide(prs, "Prompt Compression", "Large contexts are compressed using Gemini to fit LLM input limits.", [
+    "Preserves key facts and citations",
+    "Ensures answers are complete and relevant"
+])
+
+# 11. Metrics & Evaluation
+add_slide(prs, "Retrieval Metrics", "Measures how well the system finds relevant context.", [
+    "Average Similarity",
+    "Retrieval Accuracy",
+    "Precision@K",
+    "Semantic Coherence"
+])
+add_slide(prs, "Response Metrics", "Measures answer quality and completeness.", [
+    "Response Accuracy",
+    "Context Utilization",
+    "Answer Completeness",
+    "Estimated Reading Time"
+])
+add_slide(prs, "System Metrics", "Tracks overall system health and readiness.", [
+    "Total Documents/Chunks",
+    "Embedding/Data Quality",
+    "System Health/Readiness"
+])
+
+# 12. Optimization Strategies
+add_slide(prs, "Optimization Steps", "Key strategies for improving accuracy and performance:", [
+    "Hybrid retrieval for better recall",
+    "Reranking for precision",
+    "Query rewriting for intent clarification",
+    "Context expansion for procedures",
+    "Prompt compression for large documents",
+    "Caching for efficiency"
+])
+add_slide(prs, "Error Handling & User Feedback", "Robust error handling and clear feedback in UI.", [
+    "Try/except for all critical operations",
+    "User-facing error messages",
+    "Graceful halts if dependencies are missing"
+])
+add_slide(prs, "Security & Deployment", "Best practices for production readiness.", [
+    "API keys from environment variables",
+    "Pinned dependencies",
+    "Ready for containerization and cloud deployment"
+])
+
+# 13. File & Library Changes
+add_slide(prs, "File Structure Evolution", "Project files and directories:", [
+    "app.py: Streamlit UI",
+    "utils.py: Core logic and utilities",
+    "test_setup.py: Environment and import tests",
+    "requirements.txt: Dependencies",
+    "embeddings/: Embedding storage",
+    "summaries/: Cached summaries and answers"
+])
+add_slide(prs, "New Libraries Added", "Key libraries used:", [
+    "streamlit, google-generativeai, sentence-transformers",
+    "PyPDF2, python-dotenv, numpy, scikit-learn",
+    "langchain-text-splitters, rank_bm25, python-pptx"
+])
+add_slide(prs, "Major Implementations", "Features implemented:", [
+    "PDF/TXT ingestion, TOC/section extraction",
+    "Chunking and embedding generation",
+    "Hybrid retrieval and reranking",
+    "LLM answer generation with prompt engineering",
+    "Metrics dashboard and caching"
+])
+
+# 14. Challenges & Solutions
+add_slide(prs, "Challenges Faced", "Key technical and design challenges:", [
+    "Retrieval failures for technical terms",
+    "TOC and structure extraction from PDFs",
+    "Tabular data handling and merging",
+    "Procedural context completeness",
+    "Prompt engineering for LLMs",
+    "Large context size management"
+])
+add_slide(prs, "Solutions & Strategies", "How challenges were addressed:", [
+    "Hybrid retrieval and reranking",
+    "Advanced TOC/table extraction",
+    "Context expansion and prompt compression",
+    "Specialized prompts for LLMs",
+    "Continuous metrics tracking"
+])
+
+# 15. Test Results & System Health
+add_slide(prs, "Testing & Validation", "How the system was tested:", [
+    "test_setup.py for environment checks",
+    "Manual testing for procedural/tabular queries",
+    "Metrics dashboard for performance"
+])
+add_slide(prs, "System Health & Accuracy", "System health improved to >80% readiness.", [
+    "Retrieval and response accuracy increased",
+    "Direct, complete answers with citations",
+    "Robust error handling and feedback"
+])
+
+# 16. Key Learnings & Recommendations
+add_slide(prs, "Key Learnings", "Lessons from building the RAG prototype:", [
+    "Hybrid retrieval and reranking are essential",
+    "Prompt engineering must be specific",
+    "Procedural/tabular queries need special handling",
+    "Continuous metrics and feedback are vital"
+])
+add_slide(prs, "Recommendations", "For future improvements:", [
+    "Support more document formats (DOCX, PPTX)",
+    "Advanced chunking and multi-language support",
+    "User feedback loop for answer quality",
+    "Export and reporting features"
+])
+
+# 17. Thank You
+add_slide(prs, "Thank You!", "Questions?\nContact: RAG Prototype Team | July 2025")
+
+prs.save("rag_project_summary.pptx") 
