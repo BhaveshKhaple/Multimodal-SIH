@@ -18,12 +18,21 @@ Date: 2024
 
 import streamlit as st
 import os
+os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
 import uuid
 import glob
 import tempfile
-from utils import (
-    InMemoryVectorStore,
-    load_document,
+import logging
+
+# Configure logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+logging.info("Starting RAG Prototype Application")
+
+try:
+    from utils import (
+        InMemoryVectorStore,
+        load_document,
     chunk_document,
     generate_embeddings,
     save_embeddings,
@@ -49,8 +58,22 @@ from utils import (
     compress_context,
     is_table_query,
     table_confidence_score,
-    stitch_horizontal_tables
-)
+    stitch_horizontal_tables,
+    play_audio
+    )
+    logging.info("Successfully imported from utils")
+except ImportError as e:
+    logging.error(f"Failed to import from utils: {e}")
+    st.error(f"A required library is missing: {e}. Please check your installation.")
+    st.stop()
+
+try:
+    from voice_utils import start_speech_recognition, get_recognized_text, stop_speech_recognition, synthesize_speech
+    logging.info("Successfully imported from voice_utils")
+except ImportError as e:
+    logging.error(f"Failed to import from voice_utils: {e}")
+    st.error(f"A required library is missing: {e}. Please check your installation.")
+    st.stop()
 
 # =============================================================================
 # GOOGLE AI API KEY CONFIGURATION (UPDATED)
@@ -116,6 +139,10 @@ if 'current_embeddings_name' not in st.session_state:
 if 'chat_history' not in st.session_state:
     st.session_state.chat_history = []
 
+# Initialize voice_text for speech recognition
+if 'voice_text' not in st.session_state:
+    st.session_state.voice_text = ''
+
 # Track embedding model loading status for UI state management
 # IMPORTANT: 'embedding_model' from utils needs to be defined AFTER genai.configure()
 # If embedding_model relies on genai.configure, it should be loaded/initialized after it.
@@ -148,6 +175,30 @@ if not st.session_state.embedding_model_loaded:
 
 with st.sidebar:
     st.header("📄 Document Processing & Embedding Management")
+    
+    # =====================================================================
+    # FEATURE STATUS SECTION
+    # =====================================================================
+    
+    # Check Text-to-Speech availability
+    try:
+        from voice_utils import TTS_AVAILABLE
+        if TTS_AVAILABLE:
+            st.success("🔊 Text-to-Speech: Available")
+        else:
+            st.warning("🔊 Text-to-Speech: Unavailable (Missing Google Cloud TTS)")
+    except:
+        st.warning("🔊 Text-to-Speech: Unavailable")
+    
+    # Check Audio Playback availability
+    try:
+        from utils import AUDIO_PLAYBACK_AVAILABLE
+        if AUDIO_PLAYBACK_AVAILABLE:
+            st.success("🎵 Audio Playback: Available")
+        else:
+            st.warning("🎵 Audio Playback: Unavailable (Missing playsound)")
+    except:
+        st.warning("🎵 Audio Playback: Unavailable")
 
     # =====================================================================
     # UPLOAD & PROCESS NEW DOCUMENTS SECTION
@@ -381,55 +432,102 @@ for message in st.session_state.chat_history:
 
 # Place this before any use of handled_chapter_summary, before chat input and chapter summary logic
 import re
-user_query = st.chat_input(
-    "Ask a question...",
-    disabled=not st.session_state.embedding_model_loaded or len(st.session_state.vector_store.chunks_data) == 0
-)
 
-# Prevent processing or displaying empty/None user queries
-if user_query is None or (isinstance(user_query, str) and user_query.strip() == ""):
-    handled_chapter_summary = True  # Prevents further processing
-    user_query = None  # Ensure it's not processed below
+# Create a container for the chat input and voice button
+chat_input_container = st.container()
 
-# Now it's safe to use user_query!
-import re
-user_query_str = user_query if isinstance(user_query, str) else (str(user_query) if user_query is not None else "")
-user_query_lower = user_query_str.lower()
-toc_keywords = ["table of contents", "contents of the book", "list of content", "toc", "show contents", "show toc", "list chapters", "list sections", "book contents"]
-handled_chapter_summary = False if user_query is not None else True
-if any(kw in user_query_lower for kw in toc_keywords):
-    if 'toc_data' in st.session_state and st.session_state.toc_data:
-        toc_list = st.session_state.toc_data
-        toc_md = "\n".join([f"**{entry['number']}**. {entry['title']} (Page {entry['page']})" for entry in toc_list])
-        st.session_state.chat_history.append({"role": "user", "content": user_query})
-        with st.chat_message("user"):
-            st.markdown(user_query)
-        with st.chat_message("assistant"):
-            st.markdown("### Table of Contents\n" + toc_md)
-        st.session_state.chat_history.append({"role": "assistant", "content": "### Table of Contents\n" + toc_md})
-    else:
-        st.session_state.chat_history.append({"role": "user", "content": user_query})
-        with st.chat_message("user"):
-            st.markdown(user_query)
-        with st.chat_message("assistant"):
-            st.markdown("This document does not offer a table of contents or the contents could not be extracted.")
-        st.session_state.chat_history.append({"role": "assistant", "content": "This document does not offer a table of contents or the contents could not be extracted."})
-    handled_chapter_summary = True
+with chat_input_container:
+    # Create columns for chat input and voice button
+    col1, col2 = st.columns([6, 1])
+    
+    # Initialize session state for voice input if not exists
+    if 'voice_text' not in st.session_state:
+        st.session_state.voice_text = ""
+    
+    # Chat input in the first column
+    with col1:
+        user_query = st.chat_input(
+            "Ask a question...",
+            disabled=not st.session_state.embedding_model_loaded or len(st.session_state.vector_store.chunks_data) == 0,
+            key="chat_input"
+        )
+    
+    # Voice button in the second column
+    with col2:
+        voice_button = st.button("🎤", help="Click to use voice input")
+        
+        if voice_button:
+            # Instead of creating an expander here, just add instructions
+            st.write("Click 'START' and speak. Click 'STOP' when finished.")
+            
+            # Start the WebRTC streamer for audio capture - it creates its own UI
+            webrtc_ctx = start_speech_recognition()
+            
+            # Check if WebRTC is active and get recognized text
+            if webrtc_ctx.state.playing:
+                recognized_text = get_recognized_text()
+                if recognized_text:
+                    st.session_state.voice_text = recognized_text
+                    st.write(f"Recognized: {recognized_text}")
+                    
+                    # Add a button to confirm and use the recognized text
+                    if st.button("Use this text"):
+                        # This will be used as the query in the next run
+                        st.experimental_rerun()
+            else:
+                # If WebRTC is stopped, clean up
+                stop_speech_recognition()
 
-# Chapter summary by query (e.g., 'summarize chapter 2')
-chapter_match = re.match(r"summarize chapter (\d+)", user_query_lower)
-if chapter_match:
-    chapter_num = chapter_match.group(1)
-    chapter_chunks = [c for c in st.session_state.vector_store.chunks_data if c.get('chapter_number') == chapter_num]
-    if chapter_chunks:
-        chapter_title = chapter_chunks[0].get('chapter_title', f'Chapter {chapter_num}')
-        summary_prompt = f"Summarize the following 'Chapter {chapter_num}: {chapter_title}' content. Provide a comprehensive overview, highlighting key concepts, main arguments, and important takeaways. Use headings and bullet points for clarity."
-        assistant_response = iterative_summarize_chunks(chapter_chunks, summary_prompt)
-    else:
-        assistant_response = f"No content found for Chapter {chapter_num}."
-    st.markdown(assistant_response)
-    st.session_state.chat_history.append({"role": "assistant", "content": assistant_response})
-    handled_chapter_summary = True
+# =============================================================================
+# QUERY PROCESSING LOGIC
+# =============================================================================
+
+# Use voice text as query if available and user_query is None
+if st.session_state.voice_text and user_query is None:
+    user_query = st.session_state.voice_text
+    # Clear the voice text after using it
+    st.session_state.voice_text = ""
+
+# Process user query if available
+handled_chapter_summary = False
+if user_query:
+    # Now it's safe to use user_query!
+    user_query_str = user_query if isinstance(user_query, str) else (str(user_query) if user_query is not None else "")
+    user_query_lower = user_query_str.lower()
+    toc_keywords = ["table of contents", "contents of the book", "list of content", "toc", "show contents", "show toc", "list chapters", "list sections", "book contents"]
+    if any(kw in user_query_lower for kw in toc_keywords):
+        if 'toc_data' in st.session_state and st.session_state.toc_data:
+            toc_list = st.session_state.toc_data
+            toc_md = "\n".join([f"**{entry['number']}**. {entry['title']} (Page {entry['page']})" for entry in toc_list])
+            st.session_state.chat_history.append({"role": "user", "content": user_query})
+            with st.chat_message("user"):
+                st.markdown(user_query)
+            with st.chat_message("assistant"):
+                st.markdown("### Table of Contents\n" + toc_md)
+            st.session_state.chat_history.append({"role": "assistant", "content": "### Table of Contents\n" + toc_md})
+        else:
+            st.session_state.chat_history.append({"role": "user", "content": user_query})
+            with st.chat_message("user"):
+                st.markdown(user_query)
+            with st.chat_message("assistant"):
+                st.markdown("This document does not offer a table of contents or the contents could not be extracted.")
+            st.session_state.chat_history.append({"role": "assistant", "content": "This document does not offer a table of contents or the contents could not be extracted."})
+        handled_chapter_summary = True
+
+    # Chapter summary by query (e.g., 'summarize chapter 2')
+    chapter_match = re.match(r"summarize chapter (\d+)", user_query_lower)
+    if chapter_match:
+        chapter_num = chapter_match.group(1)
+        chapter_chunks = [c for c in st.session_state.vector_store.chunks_data if c.get('chapter_number') == chapter_num]
+        if chapter_chunks:
+            chapter_title = chapter_chunks[0].get('chapter_title', f'Chapter {chapter_num}')
+            summary_prompt = f"Summarize the following 'Chapter {chapter_num}: {chapter_title}' content. Provide a comprehensive overview, highlighting key concepts, main arguments, and important takeaways. Use headings and bullet points for clarity."
+            assistant_response = iterative_summarize_chunks(chapter_chunks, summary_prompt)
+        else:
+            assistant_response = f"No content found for Chapter {chapter_num}."
+        st.markdown(assistant_response)
+        st.session_state.chat_history.append({"role": "assistant", "content": assistant_response})
+        handled_chapter_summary = True
 
 # Enhanced procedural context retrieval
 procedural_keywords = ["how to", "steps to", "configure", "setup", "create", "list of", "procedure", "process", "set up", "step by step", "instruction", "install", "enable", "register", "initialize", "make", "add", "remove", "delete", "update", "edit"]
@@ -452,7 +550,7 @@ if st.session_state.last_load_error_message:
     st.error(st.session_state.last_load_error_message)
 
 # Process user query and generate response
-if not handled_chapter_summary:
+if user_query and not handled_chapter_summary:
     # Add the user query to chat history
     st.session_state.chat_history.append({"role": "user", "content": user_query})
     # Display user message
@@ -572,6 +670,12 @@ if not handled_chapter_summary:
                         with detailed_tab2:
                             st.markdown(format_metrics_for_display(response_metrics))
                 st.session_state.chat_history.append({"role": "assistant", "content": assistant_response})
+                
+                # Synthesize and play the response
+                audio_file_path = synthesize_speech(assistant_response)
+                if audio_file_path:
+                    play_audio(audio_file_path)
+
             except Exception as e:
                 error_msg = f"An error occurred while processing your question: {e}"
                 st.error(error_msg)
@@ -913,3 +1017,4 @@ if st.session_state.chapter_summaries or st.session_state.section_summaries:
                             [c for c in st.session_state.vector_store.chunks_data if c.get('section_title') == section],
                             summary_prompt
                         )
+

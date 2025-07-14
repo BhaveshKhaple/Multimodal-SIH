@@ -35,3 +35,9 @@ venv/                # Virtual environments
 
 # If you later decide rag_prototype should be ignored or a submodule:
 # rag_prototype/
+
+.vscode/
+.zencoder/
+temp/
+.data/
+global-student-465106-s0-bfb5c75f4e53.json

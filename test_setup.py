@@ -68,6 +68,20 @@ def test_imports():
         print(f"❌ TikToken import failed: {e}")
         return False
     
+    try:
+        from streamlit_webrtc import webrtc_streamer
+        print("✅ Streamlit WebRTC imported successfully")
+    except ImportError as e:
+        print(f"❌ Streamlit WebRTC import failed: {e}")
+        return False
+    
+    try:
+        import speech_recognition as sr
+        print("✅ Speech Recognition imported successfully")
+    except ImportError as e:
+        print(f"❌ Speech Recognition import failed: {e}")
+        return False
+    
     return True
 
 def test_env_file():
@@ -152,6 +166,26 @@ def test_file_structure():
     
     return True
 
+def test_voice_recognition():
+    """Test if voice recognition components are available."""
+    print("\nTesting voice recognition components...")
+    
+    try:
+        import speech_recognition as sr
+        recognizer = sr.Recognizer()
+        print("✅ Speech recognition initialized successfully")
+        
+        try:
+            from streamlit_webrtc import webrtc_streamer
+            print("✅ WebRTC components available")
+            return True
+        except Exception as e:
+            print(f"❌ WebRTC test failed: {e}")
+            return False
+    except Exception as e:
+        print(f"❌ Speech recognition test failed: {e}")
+        return False
+
 def main():
     """Run all tests."""
     print("🧪 RAG Prototype Setup Test")
@@ -163,6 +197,7 @@ def main():
         ("Environment Setup", test_env_file),
         ("Embedding Model", test_embedding_model),
         ("Gemini API", test_gemini_connection),
+        ("Voice Recognition", test_voice_recognition),
     ]
     
     results = []
