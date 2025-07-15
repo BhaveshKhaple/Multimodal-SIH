@@ -59,7 +59,8 @@ try:
     is_table_query,
     table_confidence_score,
     stitch_horizontal_tables,
-    play_audio
+    play_audio,
+    refine_answer_with_gemini
     )
     logging.info("Successfully imported from utils")
 except ImportError as e:
@@ -84,11 +85,13 @@ import google.generativeai as genai
 # Load Gemini API key from environment variables (not Streamlit secrets)
 GEMINI_API_KEY = os.getenv('GEMINI_API_KEY') or os.getenv('GOOGLE_API_KEY')
 if not GEMINI_API_KEY:
+    logging.error("Google Gemini API Key not found.")
     st.error("Google Gemini API Key not found in environment variables. Please ensure 'GEMINI_API_KEY' or 'GOOGLE_API_KEY' is set in your .env file.")
     st.stop()
 try:
     genai.configure(api_key=GEMINI_API_KEY)
 except Exception as e:
+    logging.error(f"Error configuring Google Generative AI: {e}")
     st.error(f"Error configuring Google Generative AI: {e}")
     st.stop()
 
@@ -626,9 +629,10 @@ if user_query and not handled_chapter_summary:
                         else:
                             if retrieved_chunks:
                                 # Use new structured answer function
-                                assistant_response = generate_structured_answer_with_gemini(
+                                initial_response = generate_structured_answer_with_gemini(
                                     rewritten_query, retrieved_chunks, query_embedding, st.session_state.vector_store.chunks_data, rerank_top_k=context_depth
                                 )
+                                assistant_response = refine_answer_with_gemini(initial_response)
                                 if is_procedural_query(user_query) and doc_id:
                                     save_answer_cache(doc_id, user_query, assistant_response, section_key)
                                 retrieval_metrics = calculate_retrieval_metrics(user_query, retrieved_chunks, query_embedding)
