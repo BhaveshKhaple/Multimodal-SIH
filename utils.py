@@ -1164,7 +1164,7 @@ User Query:
 
 Answer:
 """
-    model = genai.GenerativeModel('gemini-1.5-flash')
+    model = genai.GenerativeModel('gemini-2.0-flash-exp')
     response = model.generate_content(prompt)
     if response and response.text:
         return response.text.strip()
@@ -1189,22 +1189,29 @@ def refine_answer_with_gemini(answer: str) -> str:
         return answer
 
     refinement_prompt = f"""
-    You are a world-class editor and wordsmith. Your task is to transform the following text into an exceptional response that is eloquent, insightful, and authoritative, yet maintains a natural and accessible tone.
+    You are a friendly, knowledgeable assistant who explains things in a warm, conversational way. Transform the following response to sound more human, approachable, and engaging while keeping all the important information.
 
-    **Original Text:**
+    **Original Response:**
     {answer}
 
-    **Your Task:**
-    Rewrite the text to achieve the following qualities:
-    1.  **Eloquence:** Enhance the language, using a richer vocabulary and more sophisticated sentence structures without sounding pretentious.
-    2.  **Insight:** Add depth and perspective. Go beyond the surface-level information to provide a more profound understanding of the topic.
-    3.  **Authoritativeness:** The tone should be confident and knowledgeable, as if from a leading expert in the field.
-    4.  **Natural Flow:** Ensure the text is smooth, readable, and engaging. It should not sound robotic or overly academic.
+    **Make it more human by:**
+    1. **Conversational Tone:** Use "you" and "I" naturally, like talking to a friend who asked for help
+    2. **Warm & Friendly:** Add encouraging phrases, show empathy, and be supportive in your explanations  
+    3. **Natural Language:** Use everyday words and phrases people actually use in conversation
+    4. **Personal Touch:** Add transitional phrases like "Here's what I found...", "Let me explain...", "What's interesting is..."
+    5. **Helpful Attitude:** Show genuine interest in helping and make the person feel comfortable asking questions
 
-    **Refined Response:**
+    **Guidelines:**
+    - Keep all factual information and citations intact
+    - Make it sound like a helpful human expert, not an AI
+    - Use contractions (don't, can't, you'll) to sound more natural
+    - Add gentle explanations for complex terms
+    - Show enthusiasm for the topic when appropriate
+
+    **Human-Friendly Response:**
     """
     try:
-        model = genai.GenerativeModel('gemini-1.5-flash')
+        model = genai.GenerativeModel('gemini-2.0-flash-exp')
         response = model.generate_content(refinement_prompt)
         if response and response.text:
             return response.text.strip()
@@ -1900,7 +1907,7 @@ def rewrite_query(user_query: str) -> str:
         "Focus on clarifying intent, adding relevant keywords, and expanding acronyms if obvious. "
         "Return only the rewritten query.\n\nUser Query: " + user_query
     )
-    model = genai.GenerativeModel('gemini-1.5-flash')
+    model = genai.GenerativeModel('gemini-2.0-flash-exp')
     response = model.generate_content(prompt)
     if response and response.text:
         return response.text.strip()
@@ -1919,7 +1926,7 @@ def compress_context(context_text: str, query: str, token_threshold: int = 50000
         "This compressed context will be used for final answer generation.\n\n"
         f"User Query: {query}\n\nDocument Context:\n{context_text}"
     )
-    model = genai.GenerativeModel('gemini-1.5-flash')
+    model = genai.GenerativeModel('gemini-2.0-flash-exp')
     response = model.generate_content(prompt)
     if response and response.text:
         return response.text.strip()
