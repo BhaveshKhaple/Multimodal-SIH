@@ -131,7 +131,7 @@ def test_gemini_connection():
             return False
         
         genai.configure(api_key=api_key)
-        model = genai.GenerativeModel('gemini-2.0-flash-exp')  # Gemini 2.0 Flash model
+        model = genai.GenerativeModel('gemini-2.5-flash')  # Gemini 2.5 Flash model
         
         # Simple test prompt
         response = model.generate_content("Say 'Hello, RAG prototype!'")

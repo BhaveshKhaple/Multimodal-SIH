@@ -23,6 +23,7 @@ __pycache__/
 *.pyo
 .ipynb_checkpoints/  # Jupyter Notebook checkpoints
 venv/                # Virtual environments
+.env
 .env/                 # Another common name for virtual environments
 *.egg-info/
 .pytest_cache/
@@ -41,3 +42,4 @@ venv/                # Virtual environments
 temp/
 .data/
 global-student-465106-s0-bfb5c75f4e53.json
+myenv/
